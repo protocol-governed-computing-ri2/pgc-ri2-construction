@@ -1,0 +1,15 @@
+[package]
+name = "pgc-ri2-construction"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 construction: reads a proposal and admits or refuses its closure and candidates"
+publish = false
+
+[[bin]]
+name = "construct"
+path = "src/main.rs"
+
+[dependencies]
+# Declared need: each proposal entry carries the SHA-256 of its file, and construction refuses a
+# candidate whose bytes differ (GC-4). Nothing else in the standard library computes SHA-256.
+sha2 = "0.10"
