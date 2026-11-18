@@ -232,10 +232,15 @@ pub fn accept(dir: &Path) -> Result<String, String> {
     Ok(format!("accepted snapshot {id}: {} leaves, claims {claimed}", listed.len()))
 }
 
-/// Every file under `dir`, as a path relative to `root`.
+/// Every file under `dir`, as a path relative to `root`. Hidden files, whose names start with `.`,
+/// are left out: they hold what an operating system or an editor keeps, and no leaf path starts
+/// with `.` (SPECIFICATION.md §3.4).
 fn files_under(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+            continue;
+        }
         if path.is_dir() {
             files_under(root, &path, out)?;
         } else {
