@@ -1,8 +1,9 @@
 # pgc-ri2-construction
 
 The machine side of RI-2 that decides what may exist. Construction reads a proposal, establishes
-the closure that judges it, and admits or refuses each candidate. Later steps add sealing and
-acceptance.
+the closure that judges it, and admits or refuses each candidate. It seals an admitted proposal
+into a snapshot, and accepts a snapshot only after recomputing every digest from its bytes.
+`pgc-ri2-snapshot-format/SPECIFICATION.md` fixes the snapshot's bytes.
 
 ## What it reads
 
@@ -21,10 +22,17 @@ invariant that refuses it. A condition that no invariant names is reported as a 
 
 ```sh
 cargo build --release
-target/release/construct <proposal.yaml>
+target/release/construct <proposal.yaml>                    # admit or refuse
+target/release/construct <proposal.yaml> --seal ../snapshots   # and seal what it admits
+target/release/construct --accept ../snapshots/<identity>      # check a sealed snapshot
+target/release/construct --show ../snapshots/<identity> platform::PBPL_LOCAL_UNSIGNED_V0   # read one leaf
 ```
 
-It exits with status 0 when it admits everything, and 1 when it refuses anything or finds a gap.
+Each exits with status 0 on success, and 1 when it refuses anything or finds a gap. Each leaf's
+file is named after its identity, such as `artifacts/platform/PBPL_LOCAL_UNSIGNED_V0.json`, so it
+sits beside the `.md` it came from by name. `--show` checks a leaf's digest and prints it indented;
+the bytes on disk stay canonical. Construction
+seals only a proposal it admits whole, and sealing the same proposal twice gives the same identity.
 
 ## Agreement with the reference checker
 
@@ -37,6 +45,7 @@ python3 -I tools/parity.py ../pgc-ri2-construction/target/release/construct
 
 ## Dependencies
 
-One crate, `sha2`, computes the SHA-256 that each proposal entry carries (GC-4). The YAML subset
-reader is written here, so construction accepts exactly the syntax the checker accepts and refuses
-everything else.
+`sha2` computes the SHA-256 that each proposal entry carries (GC-4). `pgc-ri2-snapshot-format`,
+by path, supplies the value model, the canonical form and the digest that sealing writes. The YAML
+subset reader is written here, so construction accepts exactly the syntax the checker accepts and
+refuses everything else.

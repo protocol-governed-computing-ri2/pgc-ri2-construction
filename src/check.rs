@@ -486,12 +486,12 @@ fn add(result: &mut Findings, f: &Path, c: &str, p: &str, d: String) {
     result.entry(f.to_path_buf()).or_default().push(f3(c, p, d));
 }
 
-pub fn run(proposal: &Path) -> i32 {
+pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
     let prop = match read_proposal(proposal) {
         Ok(p) => p,
         Err(e) => {
             println!("refused: {} is malformed: {e}", name(proposal));
-            return 1;
+            return (1, None);
         }
     };
     let digest = sha256_hex(&std::fs::read(proposal).unwrap_or_default());
@@ -508,13 +508,13 @@ pub fn run(proposal: &Path) -> i32 {
         Ok(x) => x,
         Err(e) => {
             println!("refused: {e}");
-            return 1;
+            return (1, None);
         }
     };
     let mut gaps = Vec::new();
     let all: Vec<PathBuf> = policy_files.iter().chain(&candidate_files).cloned().collect();
     referential_closure(&all, &blocks, &mut early);
-    let Some(anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else { return 1 };
+    let Some(anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else { return (1, None) };
 
     // The closure judges the proposal, so construction establishes it first (SM-4). If any part of
     // the closure is refused, construction refuses the whole proposal and judges no candidate.
@@ -523,7 +523,7 @@ pub fn run(proposal: &Path) -> i32 {
         Settled::AnchorsMissing(reasons) => {
             println!("closure failure: the machine-block definition and the vocabulary must be admitted.");
             println!("{}", reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n"));
-            return 1;
+            return (1, None);
         }
     };
     let id_of = |f: &PathBuf| ident(blocks.get(f)).map(String::from);
@@ -765,7 +765,7 @@ pub fn run(proposal: &Path) -> i32 {
         let why = if refused_policy > 0 { format!("{refused_policy} closure artifacts refused") } else { format!("{profile} is not an admitted platform profile in the closure") };
         println!("\nclosure failure: {why}.");
         println!("Construction refuses the whole proposal and judges no candidate (SM-4).");
-        return 1;
+        return (1, None);
     }
 
     let (index, mut result) = match settle(&candidate_files, &blocks, &mut early, &closure, false, &anchors) {
@@ -816,5 +816,16 @@ pub fn run(proposal: &Path) -> i32 {
             println!("  {g}");
         }
     }
-    i32::from(refused > 0 || !gaps.is_empty())
+    if refused > 0 || !gaps.is_empty() {
+        return (1, None);
+    }
+    let admitted = crate::seal::Admitted {
+        all: index,
+        profile,
+        vocabulary: anchors.vocabulary.clone(),
+        proposal: show(prop.get("proposal")),
+        baseline: show(prop.get("baseline")),
+        proposed_by: show(prop.get("proposed_by")),
+    };
+    (0, Some(admitted))
 }
