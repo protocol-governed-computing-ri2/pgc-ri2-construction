@@ -170,7 +170,8 @@ pub fn accept(dir: &Path) -> Result<String, String> {
         return Err(format!("root.json does not declare format {FORMAT}"));
     }
     let listed = root.get("leaves").map(Value::list).unwrap_or(&[]);
-    let mut profile_ok = false;
+    let mut profile: Option<Value> = None;
+    let mut projections: Vec<String> = Vec::new();
     let claimed = root.get("claimed_profile").and_then(Value::as_str).unwrap_or("");
     let mut sizes: BTreeMap<String, (i64, String)> = BTreeMap::new();
     let mut store_index: Option<Vec<u8>> = None;
@@ -199,8 +200,11 @@ pub fn accept(dir: &Path) -> Result<String, String> {
                 return Err(format!("integrity: leaf {name} declares another kind than the root lists"));
             }
             if name == claimed && value.at(&["envelope", "kind"]).and_then(Value::as_str) == Some("platform_profile") {
-                profile_ok = true;
+                profile = Some(value.clone());
             }
+        }
+        if kind == "projection" {
+            projections.push(name.to_string());
         }
         if name == "store_index" && kind == "projection" {
             store_index = Some(bytes.clone());
@@ -216,9 +220,9 @@ pub fn accept(dir: &Path) -> Result<String, String> {
         let extra: Vec<String> = present.iter().filter(|p| !expected.contains(p)).map(|p| p.display().to_string()).collect();
         return Err(format!("totality: the folder holds files the root does not list: {}", extra.join(", ")));
     }
-    if !profile_ok {
+    let Some(profile) = profile else {
         return Err(format!("claimed profile: {claimed} is not a platform profile leaf of this snapshot"));
-    }
+    };
     if let Some(si) = store_index {
         let entries = from_canonical(&si).map_err(|r| r.0)?;
         let recorded: BTreeMap<String, (i64, String)> = entries.list().iter().map(|e| (
@@ -229,7 +233,37 @@ pub fn accept(dir: &Path) -> Result<String, String> {
             return Err("integrity: the store index disagrees with the leaves".into());
         }
     }
-    Ok(format!("accepted snapshot {id}: {} leaves, claims {claimed}", listed.len()))
+    let pending = against_profile(dir, claimed, &profile, &projections)?;
+    let pending = if pending.is_empty() { String::new() } else { format!("; pending: {}", pending.join(", ")) };
+    Ok(format!("accepted snapshot {id}: {} leaves, claims {claimed}{pending}", listed.len()))
+}
+
+/// Check the snapshot against what its claimed profile asks for. Every projection the profile
+/// selects is present, and acceptance performs each check the profile's genesis discharge names.
+/// Acceptance refuses a check it cannot perform. It returns the items the profile leaves pending.
+fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[String]) -> Result<Vec<String>, String> {
+    let selected = profile.at(&["declaration", "projections"]).map(|p| p.strs()).unwrap_or_default();
+    // The artifact leaves are themselves the canonical form, and integrity checked each one.
+    let missing: Vec<&str> = selected.into_iter().filter(|p| *p != "canonical_form" && !projections.iter().any(|x| x == p)).collect();
+    if !missing.is_empty() {
+        return Err(format!("claimed profile: {claimed} selects projections the snapshot lacks: {}", missing.join(", ")));
+    }
+    let discharge = profile.at(&["declaration", "genesis_discharge"]);
+    for item in discharge.and_then(|d| d.get("discharged_by")).map(|x| x.strs()).unwrap_or_default() {
+        match item {
+            // Integrity recomputed every digest from the leaf bytes above.
+            "integrity_recomputed_from_constituent_bytes" => {}
+            "composition_conformance_rules_pass" => {
+                let (_, all) = load(dir)?;
+                let refused = crate::check::composition_holds(claimed, &all);
+                if !refused.is_empty() {
+                    return Err(format!("claimed profile: the composition rules refuse {} findings, first {}", refused.len(), refused[0]));
+                }
+            }
+            other => return Err(format!("claimed profile: {claimed} names discharge {other}, which this acceptance cannot perform")),
+        }
+    }
+    Ok(discharge.and_then(|d| d.get("pending")).map(|x| x.strs()).unwrap_or_default().into_iter().map(String::from).collect())
 }
 
 /// Every file under `dir`, as a path relative to `root`. Hidden files, whose names start with `.`,

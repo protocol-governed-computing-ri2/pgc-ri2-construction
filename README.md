@@ -2,7 +2,8 @@
 
 The machine side of RI-2 that decides what may exist. Construction reads a proposal, establishes
 the closure that judges it, and admits or refuses each candidate. It seals an admitted proposal
-into a snapshot, and accepts a snapshot only after recomputing every digest from its bytes.
+into a snapshot, and accepts a snapshot only after recomputing every digest from its bytes and
+running the composition rules again over its leaves.
 `pgc-ri2-snapshot-format/SPECIFICATION.md` fixes the snapshot's bytes.
 
 ## What it reads
@@ -52,6 +53,13 @@ Construction refuses:
 The successor snapshot keeps each superseded artifact as a leaf marked `superseded_by`, and leaves
 it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/baseline_cases.py
 ../pgc-ri2-construction/target/release/construct` runs these cases.
+
+## Acceptance against the claimed profile
+
+Acceptance checks what the claimed profile requires (`SPECIFICATION.md` §4.6). It runs the
+composition rules again over the leaves, so a snapshot whose digests all agree still fails when an
+artifact breaks a rule. From `pgc-ri2-transformation`, `python3 -I tools/acceptance_cases.py
+../pgc-ri2-construction/target/release/construct` forges such snapshots and checks each refusal.
 
 ## Agreement with the reference checker
 

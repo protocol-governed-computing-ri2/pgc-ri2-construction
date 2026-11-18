@@ -289,12 +289,15 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
     let mut last = Findings::new();
     loop {
         let Some(late) = check_round(&group, &admitted, &known, policy_allowed, a) else {
+            // Name the invariant behind each reason, from the invariants admitted so far (EN-12).
+            let by = invariants_by_condition(&admitted);
+            let named = |c: &str| by.get(c).cloned().unwrap_or_else(|| "GAP: no admitted invariant".into());
             let mut reasons = Vec::new();
             for anchor in [&a.machine_block, &a.vocabulary] {
                 match file_of.iter().find(|(i, _)| i == anchor) {
                     Some((_, f)) => {
                         for (c, p, d) in early.get(f).into_iter().flatten().chain(last.get(f).into_iter().flatten()) {
-                            reasons.push(format!("{anchor} · {c} {p}: {d}"));
+                            reasons.push(format!("{anchor} · {} · {c} {p}: {d}", named(c)));
                         }
                     }
                     None => reasons.push(format!("{anchor} ·  : no admitted artifact declares it")),
@@ -305,7 +308,7 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             for f in files {
                 let firsts = first.as_ref().and_then(|x| x.get(f));
                 for (c, p, d) in early.get(f).into_iter().flatten().chain(firsts.into_iter().flatten()) {
-                    reasons.push(format!("  {} · {c} {p}: {d}", name(f)));
+                    reasons.push(format!("  {} · {} · {c} {p}: {d}", name(f), named(c)));
                 }
             }
             return Settled::AnchorsMissing(reasons);
@@ -538,6 +541,23 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
             return (1, None);
         }
     };
+    closure_rules(&profile, &anchors, &policy_files, &candidate_files, &blocks, &closure, &mut result);
+    let by_cond = invariants_by_condition(&closure);
+    let refused_policy = report("closure (the policy that judges the proposal)", &policy_files, &result, &by_cond, &mut gaps);
+    let profile_ok = closure.get(&profile).is_some_and(|b| kind_of(b) == "platform_profile");
+    if refused_policy > 0 || !profile_ok {
+        let why = if refused_policy > 0 { format!("{refused_policy} closure artifacts refused") } else { format!("{profile} is not an admitted platform profile in the closure") };
+        println!("\nclosure failure: {why}.");
+        println!("Construction refuses the whole proposal and judges no candidate (SM-4).");
+        return (1, None);
+    }
+
+    judge(&prop, &profile, &candidate_files, &blocks, &mut early, &closure, &anchors, &by_cond, policy_files.len(), gaps)
+}
+
+/// The rules that read the whole policy closure: projections, authorities, the vocabulary, both
+/// ends of each governing relation, the evidence floor and obligation coverage.
+fn closure_rules(profile: &str, anchors: &Anchors, policy_files: &[PathBuf], candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, closure: &Index, result: &mut Findings) {
     let id_of = |f: &PathBuf| ident(blocks.get(f)).map(String::from);
     let admitted_files = |kind: &str| -> Vec<(String, PathBuf)> {
         policy_files.iter().filter_map(|f| {
@@ -548,12 +568,12 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
     };
 
     // Every projection the profile selects needs an admitted projection contract (PJ-3).
-    if let Some(pb) = closure.get(&profile).filter(|b| kind_of(b) == "platform_profile") {
+    if let Some(pb) = closure.get(profile).filter(|b| kind_of(b) == "platform_profile") {
         let contracted: Vec<String> = closure.iter().filter(|(_, b)| kind_of(b) == "projection_contract").map(|(_, b)| show(b.at(&["declaration", "projection"]))).collect();
         let missing: Vec<String> = pb.at(&["declaration", "projections"]).map(|p| p.strs()).unwrap_or_default().into_iter().filter(|x| !contracted.iter().any(|c| c == x)).map(String::from).collect();
         if !missing.is_empty() {
-            if let Some(f) = policy_files.iter().find(|f| id_of(f).as_deref() == Some(profile.as_str())) {
-                add(&mut result, f, "selected_projection_has_no_contract", "declaration.projections", format!("no admitted projection contract for {}", missing.join(", ")));
+            if let Some(f) = policy_files.iter().find(|f| id_of(f).as_deref() == Some(profile)) {
+                add(result, f, "selected_projection_has_no_contract", "declaration.projections", format!("no admitted projection contract for {}", missing.join(", ")));
             }
         }
     }
@@ -576,12 +596,12 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
             _ => after,
         };
         if nm != proj.to_uppercase() {
-            add(&mut result, f, "projection_contract_misnamed_or_shared", "block.envelope.identity", format!("{i} names {nm}, but declares projection {proj}"));
+            add(result, f, "projection_contract_misnamed_or_shared", "block.envelope.identity", format!("{i} names {nm}, but declares projection {proj}"));
         }
         let mut owners = claims.iter().find(|(p, _)| *p == proj).map(|x| x.1.clone()).unwrap_or_default();
         if owners.len() > 1 {
             owners.sort();
-            add(&mut result, f, "projection_contract_misnamed_or_shared", "declaration.projection", format!("{proj} has {} contracts: {}", owners.len(), owners.join(", ")));
+            add(result, f, "projection_contract_misnamed_or_shared", "declaration.projection", format!("{proj} has {} contracts: {}", owners.len(), owners.join(", ")));
         }
     }
     // A profile with no interaction boundary states how its read surface is reached (IN-15).
@@ -589,7 +609,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         let d = blocks[&f].get("declaration").cloned().unwrap_or(Value::Map(Map::default()));
         let facilities = d.get("facilities").map(|x| x.strs()).unwrap_or_default();
         if !facilities.contains(&"interaction_boundary") && d.str_at(&["read_surface", "reach"]) == Some("not_applicable") {
-            add(&mut result, &f, "read_surface_reach_unstated", "declaration.read_surface.reach", "facilities leave out interaction_boundary, and reach is not_applicable".into());
+            add(result, &f, "read_surface_reach_unstated", "declaration.read_surface.reach", "facilities leave out interaction_boundary, and reach is not_applicable".into());
         }
     }
     // Each invariant's evidence fits its form (EN-5).
@@ -603,7 +623,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
                 lacks.push("refuses_when");
             }
             if !lacks.is_empty() {
-                add(&mut result, &f, "invariant_form_and_evidence_disagree", "declaration.discharge", format!("a refusal lacks {}", lacks.join(", ")));
+                add(result, &f, "invariant_form_and_evidence_disagree", "declaration.discharge", format!("a refusal lacks {}", lacks.join(", ")));
             }
         } else {
             let mut wrong: Vec<String> = Vec::new();
@@ -615,7 +635,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
                 wrong.push("needs structural, comparative or derivational evidence".into());
             }
             if !wrong.is_empty() {
-                add(&mut result, &f, "invariant_form_and_evidence_disagree", "declaration.discharge", format!("a property {}", wrong.join("; ")));
+                add(result, &f, "invariant_form_and_evidence_disagree", "declaration.discharge", format!("a property {}", wrong.join("; ")));
             }
         }
     }
@@ -627,10 +647,10 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         let d = &blocks[f];
         let by = d.str_at(&["declaration", "constituted_by"]);
         if by == Some(i.as_str()) {
-            add(&mut result, f, "authority_not_constituted", "declaration.constituted_by", format!("{i} constitutes itself"));
+            add(result, f, "authority_not_constituted", "declaration.constituted_by", format!("{i} constitutes itself"));
         }
         if by == Some("genesis") && roots.len() != 1 {
-            add(&mut result, f, "authority_not_constituted", "declaration.constituted_by", format!("{} genesis roots: {}", roots.len(), roots.join(", ")));
+            add(result, f, "authority_not_constituted", "declaration.constituted_by", format!("{} genesis roots: {}", roots.len(), roots.join(", ")));
         }
         let mine: HashSet<&str> = d.at(&["declaration", "jurisdiction", "decisions"]).map(|x| x.strs()).unwrap_or_default().into_iter().collect();
         for (j, g) in &auths {
@@ -639,29 +659,29 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
                 let mut shared: Vec<&str> = mine.intersection(&theirs).copied().collect();
                 if !shared.is_empty() {
                     shared.sort();
-                    add(&mut result, f, "two_authorities_claim_one_decision", "declaration.jurisdiction.decisions", format!("{} also claimed by {j}", shared.join(", ")));
+                    add(result, f, "two_authorities_claim_one_decision", "declaration.jurisdiction.decisions", format!("{} also claimed by {j}", shared.join(", ")));
                 }
             }
         }
     }
-    let prof_auth = closure.get(&profile).and_then(|b| b.str_at(&["envelope", "governance", "authority"])).map(String::from);
+    let prof_auth = closure.get(profile).and_then(|b| b.str_at(&["envelope", "governance", "authority"])).map(String::from);
     if let Some(pa) = prof_auth.filter(|s| !s.is_empty()) {
         let under: Vec<String> = candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| b.str_at(&["envelope", "governance", "authority"]) == Some(pa.as_str())).map(|b| show(b.at(&["envelope", "identity"]))).collect();
         if !under.is_empty() {
-            if let Some(pf) = policy_files.iter().find(|f| id_of(f).as_deref() == Some(profile.as_str())) {
-                add(&mut result, pf, "profile_authority_governs_its_own_subjects", "block.envelope.governance.authority", format!("{pa} also governs {}", under.join(", ")));
+            if let Some(pf) = policy_files.iter().find(|f| id_of(f).as_deref() == Some(profile)) {
+                add(result, pf, "profile_authority_governs_its_own_subjects", "block.envelope.governance.authority", format!("{pa} also governs {}", under.join(", ")));
             }
         }
     }
     // The vocabulary and its registry agree (KV-3, GS-2).
     if let (Some(vf), Some(vb)) = (policy_files.iter().find(|f| id_of(f).as_deref() == Some(anchors.vocabulary.as_str())), closure.get(&anchors.vocabulary)) {
-        for detail in vocabulary_findings(vb.get("declaration").unwrap_or(&Value::Map(Map::default())), &closure) {
-            add(&mut result, vf, "vocabulary_and_registry_disagree", "declaration.registry", detail);
+        for detail in vocabulary_findings(vb.get("declaration").unwrap_or(&Value::Map(Map::default())), closure) {
+            add(result, vf, "vocabulary_and_registry_disagree", "declaration.registry", detail);
         }
     }
     // Both ends of a governing relation agree (GS-2).
     let mut file_of_id: HashMap<String, PathBuf> = HashMap::new();
-    for f in &policy_files {
+    for f in policy_files {
         if let Some(i) = id_of(f) {
             file_of_id.insert(i, f.clone());
         }
@@ -678,7 +698,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         for i in cb.at(&["declaration", "invariants"]).map(|x| x.strs()).unwrap_or_default() {
             let named = closure.get(i).and_then(|b| b.at(&["declaration", "constitution"]));
             if closure.contains(i) && show(named) != c {
-                disagree(&mut result, &c, i, format!("{c} lists {i}, which names {}", show(named)));
+                disagree(result, &c, i, format!("{c} lists {i}, which names {}", show(named)));
             }
         }
     }
@@ -686,7 +706,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         let c = show(ib.at(&["declaration", "constitution"]));
         if let Some(cb) = closure.get(&c) {
             if !cb.at(&["declaration", "invariants"]).map(|x| x.strs()).unwrap_or_default().contains(&i.as_str()) {
-                disagree(&mut result, &c, &i, format!("{i} names {c}, which does not list it"));
+                disagree(result, &c, &i, format!("{i} names {c}, which does not list it"));
             }
         }
     }
@@ -695,7 +715,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         if let Some(sb) = closure.get(&served) {
             let back = sb.at(&["declaration", "refers_to", "environment_profile"]);
             if show(back) != e {
-                disagree(&mut result, &e, &served, format!("{e} serves {served}, which refers to {}", show(back)));
+                disagree(result, &e, &served, format!("{e} serves {served}, which refers to {}", show(back)));
             }
         }
     }
@@ -704,7 +724,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         if let Some(eb) = closure.get(&env) {
             let serves = show(eb.at(&["declaration", "serves"]));
             if serves != pr {
-                disagree(&mut result, &pr, &env, format!("{pr} refers to {env}, which serves {serves}"));
+                disagree(result, &pr, &env, format!("{pr} refers to {env}, which serves {serves}"));
             }
         }
     }
@@ -714,11 +734,11 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         for (k, kb) in by_kind("kind_contract") {
             let kind = show(kb.at(&["declaration", "contract_for"]));
             if reg.get(&kind) != Some(&k) {
-                disagree(&mut result, &k, &anchors.vocabulary, format!("{k} is for {kind}, but the registry names {}", show_opt(reg.get(&kind))));
+                disagree(result, &k, &anchors.vocabulary, format!("{k} is for {kind}, but the registry names {}", show_opt(reg.get(&kind))));
             }
             let ga = show(kb.at(&["declaration", "governance_assertion"]));
             if assertion.get(&kind) != Some(&ga) {
-                disagree(&mut result, &k, &anchors.vocabulary, format!("{k} says {ga} for {kind}, the vocabulary says {}", show_opt(assertion.get(&kind))));
+                disagree(result, &k, &anchors.vocabulary, format!("{k} says {ga} for {kind}, the vocabulary says {}", show_opt(assertion.get(&kind))));
             }
         }
     }
@@ -757,7 +777,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
             }
             misses.extend(have.iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)).map(|(n, _)| format!("{n} is not in the record")));
             if !misses.is_empty() {
-                add(&mut result, &f, "classification_misses_the_evidence_floor", "declaration.fields", misses.join("; "));
+                add(result, &f, "classification_misses_the_evidence_floor", "declaration.fields", misses.join("; "));
             }
         }
     }
@@ -767,20 +787,9 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
     for (_, f) in admitted_files("platform_constitution") {
         let uncited: Vec<&str> = blocks[&f].at(&["declaration", "obligations"]).map(|o| o.strs()).unwrap_or_default().into_iter().filter(|o| !cited.contains(*o)).collect();
         if !uncited.is_empty() {
-            add(&mut result, &f, "obligation_without_assertion", "declaration.obligations", format!("no admitted invariant cites {}", uncited.join(", ")));
+            add(result, &f, "obligation_without_assertion", "declaration.obligations", format!("no admitted invariant cites {}", uncited.join(", ")));
         }
     }
-    let by_cond = invariants_by_condition(&closure);
-    let refused_policy = report("closure (the policy that judges the proposal)", &policy_files, &result, &by_cond, &mut gaps);
-    let profile_ok = closure.get(&profile).is_some_and(|b| kind_of(b) == "platform_profile");
-    if refused_policy > 0 || !profile_ok {
-        let why = if refused_policy > 0 { format!("{refused_policy} closure artifacts refused") } else { format!("{profile} is not an admitted platform profile in the closure") };
-        println!("\nclosure failure: {why}.");
-        println!("Construction refuses the whole proposal and judges no candidate (SM-4).");
-        return (1, None);
-    }
-
-    judge(&prop, &profile, &candidate_files, &blocks, &mut early, &closure, &anchors, &by_cond, policy_files.len(), gaps)
 }
 
 /// Judge the candidates against a closure that is already established.
@@ -794,42 +803,7 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
     if against {
         baseline_checks(candidate_files, blocks, closure, &index, &mut result);
     }
-    // A read surface answers the four questions, one of them about a named artifact (IN-6, IN-11).
-    let facilities = closure.get(&profile).and_then(|b| b.at(&["declaration", "facilities"])).map(|x| x.strs()).unwrap_or_default();
-    if facilities.contains(&"inspection_read_surface") {
-        let reads: Vec<Value> = index.iter().filter(|(_, b)| kind_of(b) == "read_operation").filter_map(|(_, b)| b.get("declaration").cloned()).collect();
-        let answered: Vec<String> = reads.iter().map(|r| show(r.get("answers"))).collect();
-        let mut open: Vec<String> = ["what_it_contains", "what_governs_what", "what_it_determined", "what_it_is"].iter().filter(|q| !answered.iter().any(|a| a == *q)).map(|q| q.to_string()).collect();
-        let named = reads.iter().any(|r| r.str_at(&["answers"]) == Some("what_it_contains") && r.get("inputs").map(Value::map).is_some_and(|m| m.0.iter().any(|(_, d)| d.str_at(&["holds"]) == Some("identity"))));
-        if !named {
-            open.push("what it contains, about one named artifact".into());
-        }
-        if !open.is_empty() {
-            let ro: Vec<PathBuf> = candidate_files.iter().filter(|f| blocks.get(*f).is_some_and(|b| kind_of(b) == "read_operation")).cloned().collect();
-            let targets: Vec<PathBuf> = if ro.is_empty() { candidate_files.to_vec() } else { ro };
-            for f in &targets {
-                add(&mut result, f, "read_surface_leaves_a_question_unanswered", "declaration.answers", format!("no admitted read operation answers {}", open.join(", ")));
-            }
-        }
-    }
-    // A placement uses only the roles its governing environment profile allows (NP-6).
-    for f in candidate_files {
-        let Some(b) = blocks.get(f) else { continue };
-        if !ident(Some(b)).is_some_and(|i| index.contains(i)) || kind_of(b) != "placement" {
-            continue;
-        }
-        if let Some(Value::List(gov)) = b.at(&["envelope", "governance", "governed_by"]) {
-            for g in gov.iter().map(|v| show(Some(v))) {
-                if let Some(eb) = closure.get(&g).filter(|eb| kind_of(eb) == "environment_profile") {
-                    let allowed = eb.at(&["declaration", "allows_roles"]).map(|x| x.strs()).unwrap_or_default();
-                    let extra: Vec<&str> = b.at(&["declaration", "roles"]).map(|x| x.strs()).unwrap_or_default().into_iter().filter(|r| !allowed.contains(r)).collect();
-                    if !extra.is_empty() {
-                        add(&mut result, f, "placement_role_outside_environment", "declaration.roles", format!("{g} does not allow {}", extra.join(", ")));
-                    }
-                }
-            }
-        }
-    }
+    whole_rules(profile, closure, &index, candidate_files, blocks, &mut result);
     let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps);
     println!("\nclosure: {closure_count} admitted · proposal: {} candidates, {refused} refused", candidate_files.len());
     if !gaps.is_empty() {
@@ -851,6 +825,76 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         proposed_by: show(prop.get("proposed_by")),
     };
     (0, Some(admitted))
+}
+
+/// The rules that read the whole admitted set, beyond one artifact at a time.
+fn whole_rules(profile: &str, closure: &Index, index: &Index, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, result: &mut Findings) {
+    // A read surface answers the four questions, one of them about a named artifact (IN-6, IN-11).
+    let facilities = closure.get(profile).and_then(|b| b.at(&["declaration", "facilities"])).map(|x| x.strs()).unwrap_or_default();
+    if facilities.contains(&"inspection_read_surface") {
+        let reads: Vec<Value> = index.iter().filter(|(_, b)| kind_of(b) == "read_operation").filter_map(|(_, b)| b.get("declaration").cloned()).collect();
+        let answered: Vec<String> = reads.iter().map(|r| show(r.get("answers"))).collect();
+        let mut open: Vec<String> = ["what_it_contains", "what_governs_what", "what_it_determined", "what_it_is"].iter().filter(|q| !answered.iter().any(|a| a == *q)).map(|q| q.to_string()).collect();
+        let named = reads.iter().any(|r| r.str_at(&["answers"]) == Some("what_it_contains") && r.get("inputs").map(Value::map).is_some_and(|m| m.0.iter().any(|(_, d)| d.str_at(&["holds"]) == Some("identity"))));
+        if !named {
+            open.push("what it contains, about one named artifact".into());
+        }
+        if !open.is_empty() {
+            let ro: Vec<PathBuf> = candidate_files.iter().filter(|f| blocks.get(*f).is_some_and(|b| kind_of(b) == "read_operation")).cloned().collect();
+            let targets: Vec<PathBuf> = if ro.is_empty() { candidate_files.to_vec() } else { ro };
+            for f in &targets {
+                add(result, f, "read_surface_leaves_a_question_unanswered", "declaration.answers", format!("no admitted read operation answers {}", open.join(", ")));
+            }
+        }
+    }
+    // A placement uses only the roles its governing environment profile allows (NP-6).
+    for f in candidate_files {
+        let Some(b) = blocks.get(f) else { continue };
+        if !ident(Some(b)).is_some_and(|i| index.contains(i)) || kind_of(b) != "placement" {
+            continue;
+        }
+        if let Some(Value::List(gov)) = b.at(&["envelope", "governance", "governed_by"]) {
+            for g in gov.iter().map(|v| show(Some(v))) {
+                if let Some(eb) = closure.get(&g).filter(|eb| kind_of(eb) == "environment_profile") {
+                    let allowed = eb.at(&["declaration", "allows_roles"]).map(|x| x.strs()).unwrap_or_default();
+                    let extra: Vec<&str> = b.at(&["declaration", "roles"]).map(|x| x.strs()).unwrap_or_default().into_iter().filter(|r| !allowed.contains(r)).collect();
+                    if !extra.is_empty() {
+                        add(result, f, "placement_role_outside_environment", "declaration.roles", format!("{g} does not allow {}", extra.join(", ")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run the composition rules again over a sealed snapshot's artifacts, with the snapshot's own policy
+/// as the closure (the genesis discharge `composition_conformance_rules_pass`). Return each refusal.
+pub fn composition_holds(claimed: &str, all: &Index) -> Vec<String> {
+    let Some(anchors) = anchors_in(claimed, all) else {
+        return vec![format!("{claimed} names no kind vocabulary, or the snapshot holds no single machine-block definition")];
+    };
+    let files: Vec<PathBuf> = all.order.iter().map(PathBuf::from).collect();
+    let blocks: HashMap<PathBuf, Value> = all.iter().map(|(i, b)| (PathBuf::from(i), b.clone())).collect();
+    let group: Vec<(PathBuf, Value)> = files.iter().map(|f| (f.clone(), blocks[f].clone())).collect();
+    let known: HashSet<String> = all.order.iter().cloned().collect();
+    let Some(mut result) = check_round(&group, all, &known, true, &anchors) else {
+        return vec!["the vocabulary or the machine-block definition is missing".into()];
+    };
+    // The candidates are the artifacts outside the policy lanes, as at construction.
+    let lane_of: HashMap<String, String> = all.get(&anchors.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).map(Value::list).unwrap_or(&[])
+        .iter().map(|e| (show(e.get("kind")), show(e.get("lane")))).collect();
+    let (policy, candidates): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned()
+        .partition(|f| lane_of.get(kind_of(&blocks[f])).is_some_and(|l| POLICY_LANES.contains(&l.as_str())));
+    closure_rules(claimed, &anchors, &policy, &candidates, &blocks, all, &mut result);
+    whole_rules(claimed, all, all, &candidates, &blocks, &mut result);
+    let by = invariants_by_condition(all);
+    let mut out = Vec::new();
+    for f in &files {
+        for (c, p, d) in result.get(f).into_iter().flatten() {
+            out.push(format!("{} · {} · {c} {p}: {d}", f.display(), by.get(c).map(String::as_str).unwrap_or("GAP: no admitted invariant")));
+        }
+    }
+    out
 }
 
 /// The closure of a proposal against a baseline is the baseline itself: the governance in force
