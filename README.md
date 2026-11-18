@@ -29,8 +29,9 @@ target/release/construct --show ../snapshots/<identity> platform::PBPL_LOCAL_UNS
 ```
 
 Each exits with status 0 on success, and 1 when it refuses anything or finds a gap. Each leaf's
-file is named after its identity, such as `artifacts/platform/PBPL_LOCAL_UNSIGNED_V0.json`, so it
-sits beside the `.md` it came from by name. `--show` checks a leaf's digest and prints it indented;
+file sits in its kind's folder and is named after its identity, such as
+`artifacts/platform/PLACEMENT/PBPL_LOCAL_UNSIGNED_V0.json`. The registry files the `.md` it came from
+under the same kind folder and stem. `--show` checks a leaf's digest and prints it indented;
 the bytes on disk stay canonical. Construction
 seals only a proposal it admits whole, and sealing the same proposal twice gives the same identity.
 

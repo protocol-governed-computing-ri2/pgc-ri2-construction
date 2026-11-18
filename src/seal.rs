@@ -35,6 +35,8 @@ fn s(x: &str) -> Value {
 struct Leaf {
     name: String,
     kind: &'static str,
+    /// The artifact's kind, for an artifact leaf.
+    artifact_kind: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -49,7 +51,7 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
     for (id, block) in a.all.iter() {
         let bytes = canonical(block).map_err(|r| format!("{id} has no canonical form: {}", r.0))?;
         by_identity.insert(id.clone(), (kind_of(block), digest(&bytes)));
-        leaves.push(Leaf { name: id.clone(), kind: "artifact", bytes });
+        leaves.push(Leaf { name: id.clone(), kind: "artifact", artifact_kind: Some(kind_of(block)), bytes });
     }
     let profile = a.all.get(&a.profile).ok_or("the claimed profile is not admitted")?;
     let selected: Vec<String> = profile.at(&["declaration", "projections"]).map(|p| p.strs().into_iter().map(String::from).collect()).unwrap_or_default();
@@ -87,7 +89,7 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
             other => return Err(format!("the profile selects projection {other}, which construction cannot derive yet")),
         };
         let bytes = canonical(&value).map_err(|r| format!("projection {p} has no canonical form: {}", r.0))?;
-        leaves.push(Leaf { name: p.clone(), kind: "projection", bytes });
+        leaves.push(Leaf { name: p.clone(), kind: "projection", artifact_kind: None, bytes });
     }
     if store_index {
         // Every other leaf by digest, with its size and type. It lists itself nowhere.
@@ -97,15 +99,21 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
             entries.insert(d.clone(), map(vec![("digest", s(&d)), ("size", Value::Int(l.bytes.len() as i64)), ("leaf_type", s(l.kind))]));
         }
         let bytes = canonical(&Value::List(entries.into_values().collect())).map_err(|r| r.0)?;
-        leaves.push(Leaf { name: "store_index".into(), kind: "projection", bytes });
+        leaves.push(Leaf { name: "store_index".into(), kind: "projection", artifact_kind: None, bytes });
     }
-    let mut listed: Vec<(String, String, String)> = leaves.iter().map(|l| (l.kind.to_string(), l.name.clone(), digest(&l.bytes))).collect();
+    let mut listed: Vec<(String, String, String, Option<String>)> = leaves.iter().map(|l| (l.kind.to_string(), l.name.clone(), digest(&l.bytes), l.artifact_kind.clone())).collect();
     listed.sort();
     let root = map(vec![
         ("format", s(FORMAT)),
         ("claimed_profile", s(&a.profile)),
         ("provenance", map(vec![("proposal", s(&a.proposal)), ("baseline", s(&a.baseline)), ("proposed_by", s(&a.proposed_by))])),
-        ("leaves", Value::List(listed.into_iter().map(|(t, n, d)| map(vec![("type", s(&t)), ("name", s(&n)), ("digest", s(&d))])).collect())),
+        ("leaves", Value::List(listed.into_iter().map(|(t, n, d, k)| {
+            let mut entry = vec![("type", s(&t)), ("name", s(&n)), ("digest", s(&d))];
+            if let Some(k) = k {
+                entry.push(("kind", s(&k)));
+            }
+            map(entry)
+        }).collect())),
         ("integrity", map(vec![("value", s("sha256_of_these_root_bytes")), ("covers", Value::List(vec![s("this_root"), s("every_leaf_this_root_lists")]))])),
     ]);
     let root_bytes = canonical(&root).map_err(|r| format!("the root has no canonical form: {}", r.0))?;
@@ -128,7 +136,7 @@ pub fn seal(a: &Admitted, out: &Path) -> Result<String, String> {
         std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
     for l in &leaves {
-        let path = tmp.join(leaf_path(l.kind, &l.name).map_err(|r| r.0)?);
+        let path = tmp.join(leaf_path(l.kind, &l.name, l.artifact_kind.as_deref()).map_err(|r| r.0)?);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
         std::fs::write(path, &l.bytes).map_err(io)?;
     }
@@ -161,7 +169,8 @@ pub fn accept(dir: &Path) -> Result<String, String> {
         let d = l.get("digest").and_then(Value::as_str).ok_or("a leaf without a digest")?;
         let name = l.get("name").and_then(Value::as_str).unwrap_or("");
         let kind = l.get("type").and_then(Value::as_str).unwrap_or("");
-        let rel = leaf_path(kind, name).map_err(|r| format!("integrity: {}", r.0))?;
+        let listed_kind = l.get("kind").and_then(Value::as_str);
+        let rel = leaf_path(kind, name, listed_kind).map_err(|r| format!("integrity: {}", r.0))?;
         let bytes = std::fs::read(dir.join(&rel)).map_err(|e| format!("integrity: leaf {name} ({}): {e}", rel.display()))?;
         if digest(&bytes) != d {
             return Err(format!("integrity: leaf {name} has digest {}, the root lists {d}", digest(&bytes)));
@@ -175,6 +184,9 @@ pub fn accept(dir: &Path) -> Result<String, String> {
         if kind == "artifact" {
             if value.at(&["envelope", "identity"]).and_then(Value::as_str) != Some(name) {
                 return Err(format!("integrity: leaf {name} declares another identity"));
+            }
+            if value.at(&["envelope", "kind"]).and_then(Value::as_str) != listed_kind {
+                return Err(format!("integrity: leaf {name} declares another kind than the root lists"));
             }
             if name == claimed && value.at(&["envelope", "kind"]).and_then(Value::as_str) == Some("platform_profile") {
                 profile_ok = true;
@@ -233,7 +245,7 @@ pub fn show(dir: &Path, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the snapshot lists no leaf named {name}"))?;
     let kind = leaf.get("type").and_then(Value::as_str).unwrap_or("");
     let d = leaf.get("digest").and_then(Value::as_str).unwrap_or("");
-    let rel = leaf_path(kind, name).map_err(|r| r.0)?;
+    let rel = leaf_path(kind, name, leaf.get("kind").and_then(Value::as_str)).map_err(|r| r.0)?;
     let bytes = std::fs::read(dir.join(&rel)).map_err(|e| format!("{}: {e}", rel.display()))?;
     if digest(&bytes) != d {
         return Err(format!("{name} has digest {}, the root lists {d}", digest(&bytes)));
