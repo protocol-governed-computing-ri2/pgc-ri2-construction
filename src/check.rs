@@ -480,9 +480,11 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
             if inv.is_none() && !gaps.contains(&c) {
                 gaps.push(c.clone());
             }
-            if let Some(i) = inv {
+            if let Some(ids) = inv {
                 let who = ident(blocks.get(f)).map(String::from).unwrap_or_else(|| name(f));
-                det.violations.push((i.clone(), crate::record::violation(&who, &c, &p)));
+                for i in identities_in_text(ids) {
+                    det.violations.push((i, crate::record::violation(&who, &c, &p)));
+                }
             }
             println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted invariant".into()));
             println!("              {p}: {d}");
@@ -491,11 +493,30 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
     refused
 }
 
+/// Each condition, with every invariant that names it, sorted and joined by ", ". Several invariants
+/// may name one condition, and a refusal under it violates each of them. An invariant with a title
+/// shows it beside its identity.
 fn invariants_by_condition(index: &Index) -> HashMap<String, String> {
-    index.iter()
-        .filter(|(_, b)| kind_of(b) == "platform_invariant")
-        .filter_map(|(i, b)| b.str_at(&["declaration", "refuses_when"]).map(|c| (c.to_string(), i.clone())))
-        .collect()
+    let mut by: HashMap<String, Vec<String>> = HashMap::new();
+    for (i, b) in index.iter().filter(|(_, b)| kind_of(b) == "platform_invariant") {
+        if let Some(c) = b.str_at(&["declaration", "refuses_when"]) {
+            let shown = match b.str_at(&["declaration", "title"]) {
+                Some(t) => format!("{i} ({t})"),
+                None => i.clone(),
+            };
+            by.entry(c.to_string()).or_default().push(shown);
+        }
+    }
+    by.into_iter().map(|(c, mut ids)| {
+        ids.sort();
+        (c, ids.join(", "))
+    }).collect()
+}
+
+/// The identities in a shown list of invariants, leaving out their titles. A record names
+/// identities only.
+fn identities_in_text(shown: &str) -> Vec<String> {
+    shown.split([' ', ',', '(', ')']).filter(|t| is_identity(t)).map(String::from).collect()
 }
 
 fn add(result: &mut Findings, f: &Path, c: &str, p: &str, d: String) {
@@ -556,10 +577,12 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
             println!("{}", reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n"));
             for r in &reasons {
                 let parts: Vec<&str> = r.split(" · ").collect();
-                if parts.len() > 2 && is_identity(parts[1]) {
+                if parts.len() > 2 && !identities_in_text(parts[1]).is_empty() {
                     let mut cp = parts[2].split_whitespace();
                     let (c, p) = (cp.next().unwrap_or(""), cp.next().unwrap_or("").trim_end_matches(':'));
-                    det.violations.push((parts[1].to_string(), crate::record::violation(parts[0].trim(), c, p)));
+                    for i in identities_in_text(parts[1]) {
+                        det.violations.push((i, crate::record::violation(parts[0].trim(), c, p)));
+                    }
                 }
             }
             det.closure_failed = true;

@@ -84,6 +84,7 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
     let h = d.get("holds").and_then(Value::as_str).unwrap_or("None");
     let ok = match h {
         "word" => value.as_str().is_some_and(is_word),
+        "text" => value.as_str().is_some_and(|s| !s.trim().is_empty() && !s.contains('\n')),
         "number" => matches!(value, Value::Int(_)),
         "yes_no" => matches!(value, Value::Bool(_)),
         "identity" => value.as_str().is_some_and(is_identity),
