@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::fields::{fits_mapping, Finding, Index, Run};
+use crate::fields::{fits_mapping, is_identity, Finding, Index, Run};
+use crate::record::Determination;
 use crate::value::{repr, repr_str, show, Map, Value};
 use crate::yaml;
 
@@ -467,7 +468,7 @@ fn vocabulary_findings(vocab: &Value, index: &Index) -> Vec<String> {
     out
 }
 
-fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>) -> usize {
+fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, blocks: &HashMap<PathBuf, Value>, det: &mut Determination) -> usize {
     println!("{title}");
     let mut refused = 0;
     for f in files {
@@ -478,6 +479,10 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
             let inv = refused_by.get(&c);
             if inv.is_none() && !gaps.contains(&c) {
                 gaps.push(c.clone());
+            }
+            if let Some(i) = inv {
+                let who = ident(blocks.get(f)).map(String::from).unwrap_or_else(|| name(f));
+                det.violations.push((i.clone(), crate::record::violation(&who, &c, &p)));
             }
             println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted invariant".into()));
             println!("              {p}: {d}");
@@ -497,11 +502,12 @@ fn add(result: &mut Findings, f: &Path, c: &str, p: &str, d: String) {
     result.entry(f.to_path_buf()).or_default().push(f3(c, p, d));
 }
 
-pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::seal::Admitted>) {
+pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -> (i32, Option<crate::seal::Admitted>) {
     let prop = match read_proposal(proposal) {
         Ok(p) => p,
         Err(e) => {
             println!("refused: {} is malformed: {e}", name(proposal));
+            det.closure_failed = true;
             return (1, None);
         }
     };
@@ -509,6 +515,12 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
     let profile = show(prop.at(&["closure", "claimed_profile"]));
     println!("proposal {} · sha256 {digest}", show(prop.get("proposal")));
     println!("claims {profile} · baseline {}\n", show(prop.get("baseline")));
+    det.subject_ref = digest.clone();
+    det.claimed = profile.clone();
+    det.input_ref = match show(prop.get("baseline")).as_str() {
+        "none" => show(prop.get("proposal")),
+        b => format!("{}@{b}", show(prop.get("proposal"))),
+    };
 
     let base = proposal.parent().unwrap_or(Path::new("."));
     let mut blocks = HashMap::new();
@@ -519,6 +531,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         Ok(x) => x,
         Err(e) => {
             println!("refused: {e}");
+            det.closure_failed = true;
             return (1, None);
         }
     };
@@ -527,9 +540,12 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
     referential_closure(&all, &blocks, &mut early);
     let baseline = show(prop.get("baseline"));
     if baseline != "none" {
-        return against_baseline(&prop, &profile, &baseline, snapshots, &policy_files, &candidate_files, &blocks, &mut early, gaps);
+        return against_baseline(&prop, &profile, &baseline, snapshots, &policy_files, &candidate_files, &blocks, &mut early, gaps, det);
     }
-    let Some(anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else { return (1, None) };
+    let Some(anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else {
+        det.closure_failed = true;
+        return (1, None);
+    };
 
     // The closure judges the proposal, so construction establishes it first (SM-4). If any part of
     // the closure is refused, construction refuses the whole proposal and judges no candidate.
@@ -538,21 +554,32 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::sea
         Settled::AnchorsMissing(reasons) => {
             println!("closure failure: the machine-block definition and the vocabulary must be admitted.");
             println!("{}", reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n"));
+            for r in &reasons {
+                let parts: Vec<&str> = r.split(" · ").collect();
+                if parts.len() > 2 && is_identity(parts[1]) {
+                    let mut cp = parts[2].split_whitespace();
+                    let (c, p) = (cp.next().unwrap_or(""), cp.next().unwrap_or("").trim_end_matches(':'));
+                    det.violations.push((parts[1].to_string(), crate::record::violation(parts[0].trim(), c, p)));
+                }
+            }
+            det.closure_failed = true;
             return (1, None);
         }
     };
     closure_rules(&profile, &anchors, &policy_files, &candidate_files, &blocks, &closure, &mut result);
     let by_cond = invariants_by_condition(&closure);
-    let refused_policy = report("closure (the policy that judges the proposal)", &policy_files, &result, &by_cond, &mut gaps);
+    (det.closure, det.rules) = closure_of(&closure, &anchors);
+    let refused_policy = report("closure (the policy that judges the proposal)", &policy_files, &result, &by_cond, &mut gaps, &blocks, det);
     let profile_ok = closure.get(&profile).is_some_and(|b| kind_of(b) == "platform_profile");
     if refused_policy > 0 || !profile_ok {
         let why = if refused_policy > 0 { format!("{refused_policy} closure artifacts refused") } else { format!("{profile} is not an admitted platform profile in the closure") };
         println!("\nclosure failure: {why}.");
+        det.closure_failed = true;
         println!("Construction refuses the whole proposal and judges no candidate (SM-4).");
         return (1, None);
     }
 
-    judge(&prop, &profile, &candidate_files, &blocks, &mut early, &closure, &anchors, &by_cond, policy_files.len(), gaps)
+    judge(&prop, &profile, &candidate_files, &blocks, &mut early, &closure, &anchors, &by_cond, policy_files.len(), gaps, det)
 }
 
 /// The rules that read the whole policy closure: projections, authorities, the vocabulary, both
@@ -794,7 +821,7 @@ fn closure_rules(profile: &str, anchors: &Anchors, policy_files: &[PathBuf], can
 
 /// Judge the candidates against a closure that is already established.
 #[allow(clippy::too_many_arguments)]
-fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, closure: &Index, anchors: &Anchors, by_cond: &HashMap<String, String>, closure_count: usize, mut gaps: Vec<String>) -> (i32, Option<crate::seal::Admitted>) {
+fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, closure: &Index, anchors: &Anchors, by_cond: &HashMap<String, String>, closure_count: usize, mut gaps: Vec<String>, det: &mut Determination) -> (i32, Option<crate::seal::Admitted>) {
     let against = show(prop.get("baseline")) != "none";
     let (index, mut result) = match settle(candidate_files, blocks, early, closure, false, anchors, against) {
         Settled::Admitted(i, r) => (i, r),
@@ -804,7 +831,7 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         baseline_checks(candidate_files, blocks, closure, &index, &mut result);
     }
     whole_rules(profile, closure, &index, candidate_files, blocks, &mut result);
-    let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps);
+    let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
     println!("\nclosure: {closure_count} admitted · proposal: {} candidates, {refused} refused", candidate_files.len());
     if !gaps.is_empty() {
         println!("conditions no admitted invariant names:");
@@ -901,35 +928,51 @@ pub fn composition_holds(claimed: &str, all: &Index) -> Vec<String> {
 /// (`4d` §12.1). Construction accepts the baseline snapshot first, and refuses the proposal when the
 /// baseline fails any check (SN-8, SN-9).
 #[allow(clippy::too_many_arguments)]
-fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Option<&Path>, policy_files: &[PathBuf], candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, gaps: Vec<String>) -> (i32, Option<crate::seal::Admitted>) {
-    let refuse = |why: String| {
+fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Option<&Path>, policy_files: &[PathBuf], candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, gaps: Vec<String>, det: &mut Determination) -> (i32, Option<crate::seal::Admitted>) {
+    let refuse = |det: &mut Determination, why: String| {
         println!("refused: {why}");
+        det.closure_failed = true;
         (1, None)
     };
     let Some(dir) = snapshots else {
-        return refuse(format!("the proposal names baseline {baseline}; give --snapshots <dir> so construction can read it"));
+        return refuse(det, format!("the proposal names baseline {baseline}; give --snapshots <dir> so construction can read it"));
     };
     let snap = dir.join(baseline);
     if let Err(why) = crate::seal::accept(&snap) {
-        return refuse(format!("baseline {baseline}: {why}"));
+        return refuse(det, format!("baseline {baseline}: {why}"));
     }
     if !policy_files.is_empty() {
-        return refuse("a proposal against a baseline lists no policy: the baseline's admitted policy is the closure".into());
+        return refuse(det, "a proposal against a baseline lists no policy: the baseline's admitted policy is the closure".into());
     }
     let (claimed, base) = match crate::seal::load(&snap) {
         Ok(x) => x,
-        Err(why) => return refuse(format!("baseline {baseline}: {why}")),
+        Err(why) => return refuse(det, format!("baseline {baseline}: {why}")),
     };
     if claimed != profile {
-        return refuse(format!("the proposal claims {profile}, and its baseline claims {claimed}"));
+        return refuse(det, format!("the proposal claims {profile}, and its baseline claims {claimed}"));
     }
     let Some(anchors) = anchors_in(profile, &base) else {
-        return refuse(format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
+        return refuse(det, format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
     };
+    (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
     println!("  {} artifacts in force, from snapshot {baseline}", base.len());
     let by_cond = invariants_by_condition(&base);
-    judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps)
+    judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det)
+}
+
+/// The closure a record names: each policy artifact in force, with its authority, and the
+/// invariants among them. A superseded artifact is no longer in force.
+fn closure_of(index: &Index, anchors: &Anchors) -> (Vec<(String, String)>, Vec<String>) {
+    let lane_of: HashMap<String, String> = index.get(&anchors.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).map(Value::list).unwrap_or(&[])
+        .iter().map(|e| (show(e.get("kind")), show(e.get("lane")))).collect();
+    let superseded: HashSet<&str> = index.iter().filter_map(|(_, b)| b.str_at(&["envelope", "governance", "supersedes"])).collect();
+    let in_force: Vec<(&String, &Value)> = index.iter()
+        .filter(|(i, b)| !superseded.contains(i.as_str()) && lane_of.get(kind_of(b)).is_some_and(|l| POLICY_LANES.contains(&l.as_str())))
+        .collect();
+    let closure = in_force.iter().map(|(i, b)| ((*i).clone(), show(b.at(&["envelope", "governance", "authority"])))).collect();
+    let rules = in_force.iter().filter(|(_, b)| kind_of(b) == "platform_invariant").map(|(i, _)| (*i).clone()).collect();
+    (closure, rules)
 }
 
 /// Find the vocabulary and the machine-block definition among admitted artifacts.

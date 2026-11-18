@@ -1,5 +1,6 @@
-//! `construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>]`: admit or refuse a proposal, and
-//! seal the admitted set into a snapshot. A proposal against a baseline needs `--snapshots`, where
+//! `construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>] [--evidence <dir>]`: admit or refuse
+//! a proposal, and seal the admitted set into a snapshot. With `--evidence`, construction writes its
+//! determination record there, named by its digest. A proposal against a baseline needs `--snapshots`, where
 //! construction finds the baseline by its identity.
 //! `construct --accept <snapshot-dir>`: check a sealed snapshot before anything runs against it.
 //! `construct --show <snapshot-dir> <name>`: print one leaf, found by its name, indented for people.
@@ -12,13 +13,14 @@
 
 mod check;
 mod fields;
+mod record;
 mod seal;
 mod value;
 mod yaml;
 
 use std::path::Path;
 
-const USAGE: &str = "usage: construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>]\n       construct --accept <snapshot-dir>\n       construct --show <snapshot-dir> <name>";
+const USAGE: &str = "usage: construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>] [--evidence <dir>]\n       construct --accept <snapshot-dir>\n       construct --show <snapshot-dir> <name>";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,7 +47,7 @@ fn main() {
             }
         },
         [proposal, rest @ ..] if !proposal.starts_with("--") => match options(rest) {
-            Some((snapshots, seal_to)) => construct(Path::new(proposal), snapshots, seal_to),
+            Some((snapshots, seal_to, evidence)) => construct(Path::new(proposal), snapshots, seal_to, evidence),
             None => usage(),
         },
         _ => usage(),
@@ -58,38 +60,56 @@ fn usage() -> i32 {
     2
 }
 
-/// `--snapshots <dir>` and `--seal <dir>`, each at most once, in any order.
-fn options<'a>(rest: &[&'a str]) -> Option<(Option<&'a Path>, Option<&'a Path>)> {
-    let (mut snapshots, mut seal_to) = (None, None);
+/// `--snapshots <dir>`, `--seal <dir>` and `--evidence <dir>`, each at most once, in any order.
+type Options<'a> = (Option<&'a Path>, Option<&'a Path>, Option<&'a Path>);
+fn options<'a>(rest: &[&'a str]) -> Option<Options<'a>> {
+    let (mut snapshots, mut seal_to, mut evidence) = (None, None, None);
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let value = Path::new(*it.next()?);
         match *flag {
             "--snapshots" if snapshots.is_none() => snapshots = Some(value),
             "--seal" if seal_to.is_none() => seal_to = Some(value),
+            "--evidence" if evidence.is_none() => evidence = Some(value),
             _ => return None,
         }
     }
-    Some((snapshots, seal_to))
+    Some((snapshots, seal_to, evidence))
 }
 
-fn construct(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Path>) -> i32 {
-    let (code, admitted) = check::run(proposal, snapshots);
-    let Some(out) = seal_to else { return code };
+fn construct(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Path>, evidence: Option<&Path>) -> i32 {
+    let mut det = record::Determination::default();
+    let (code, state) = judge_and_seal(proposal, snapshots, seal_to, &mut det);
+    let Some(dir) = evidence else { return code };
+    match det.write(dir, code, &state) {
+        Ok(id) => println!("recorded {id}"),
+        Err(why) => println!("no record: {why}"),
+    }
+    code
+}
+
+/// Judge the proposal and seal what construction admits. Return the exit code and what the
+/// consequence permitted, for the record.
+fn judge_and_seal(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Path>, det: &mut record::Determination) -> (i32, String) {
+    let (code, admitted) = check::run(proposal, snapshots, det);
+    let Some(out) = seal_to else {
+        let state = if code == 0 { "admitted_unsealed" } else { "nothing_proceeded" };
+        return (code, state.to_string());
+    };
     match admitted {
         Some(admitted) if code == 0 => match seal::seal(&admitted, out) {
             Ok(id) => {
                 println!("\nsealed snapshot {id}");
-                0
+                (0, format!("sealed:{id}"))
             }
             Err(why) => {
                 println!("\nsealing refused: {why}");
-                1
+                (1, "nothing_proceeded".to_string())
             }
         },
         _ => {
             println!("\nnothing sealed: construction refused the proposal");
-            code
+            (code, "nothing_proceeded".to_string())
         }
     }
 }

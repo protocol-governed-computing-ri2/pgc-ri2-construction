@@ -26,6 +26,7 @@ cargo build --release
 target/release/construct <proposal.yaml>                    # admit or refuse
 target/release/construct <proposal.yaml> --seal ../snapshots   # and seal what it admits
 target/release/construct <change.yaml> --snapshots ../snapshots --seal ../snapshots   # against a baseline
+target/release/construct <proposal.yaml> --seal ../snapshots --evidence ../evidence   # and write its record
 target/release/construct --accept ../snapshots/<identity>      # check a sealed snapshot
 target/release/construct --show ../snapshots/<identity> platform::PBPL_LOCAL_UNSIGNED_V0   # read one leaf
 ```
@@ -53,6 +54,16 @@ Construction refuses:
 The successor snapshot keeps each superseded artifact as a leaf marked `superseded_by`, and leaves
 it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/baseline_cases.py
 ../pgc-ri2-construction/target/release/construct` runs these cases.
+
+## Construction records
+
+With `--evidence <dir>`, construction writes one determination record per proposal, as canonical
+JSON named by its digest (Architecture §10). The record holds exactly the fields
+`platform::PPCN_EVIDENCE_V0` defines, in its two classes. Its `subject_ref` is the proposal's
+digest, and its `governing_ref` is the claimed profile. Its results mark each invariant of the
+closure as holding or violated, and name each violation as `<artifact>#<condition>@<path>`. A
+refusal gets as full a record as an admission. `tools/parity.py` checks each case's record against
+that definition.
 
 ## Acceptance against the claimed profile
 
