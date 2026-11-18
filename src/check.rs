@@ -250,7 +250,7 @@ pub enum Settled {
 /// Check one group of files against an index that starts from `base`. Construction's index holds
 /// admitted artifacts only, so refusing one artifact can refuse the artifacts that refer to it.
 /// Check again until a round refuses nothing new.
-fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, base: &Index, policy_allowed: bool, a: &Anchors) -> Settled {
+fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, base: &Index, policy_allowed: bool, a: &Anchors, against_baseline: bool) -> Settled {
     let mut owners: Vec<(String, Vec<PathBuf>)> = Vec::new();
     for f in files {
         if let Some(id) = ident(blocks.get(f)) {
@@ -263,7 +263,15 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
     for (id, fs) in &owners {
         if fs.len() > 1 || base.contains(id) {
             for f in fs {
-                early.entry(f.clone()).or_default().push(f3("two_candidates_declare_one_identity", "block.envelope.identity", id.clone()));
+                // Against a baseline, an identity kept with another canonical form is an amendment in
+                // disguise (SU-11, ID-5). An identity repeated unchanged is a second arrival (ID-4).
+                let changed = against_baseline && fs.len() == 1 && base.get(id).is_some_and(|b| Some(b) != blocks.get(f));
+                let finding = if changed {
+                    f3("identity_kept_while_canonical_form_changed", "block.envelope.identity", format!("{id} is in the baseline with another canonical form, and a change takes a new identity"))
+                } else {
+                    f3("two_candidates_declare_one_identity", "block.envelope.identity", id.clone())
+                };
+                early.entry(f.clone()).or_default().push(finding);
             }
         }
     }
@@ -486,7 +494,7 @@ fn add(result: &mut Findings, f: &Path, c: &str, p: &str, d: String) {
     result.entry(f.to_path_buf()).or_default().push(f3(c, p, d));
 }
 
-pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
+pub fn run(proposal: &Path, snapshots: Option<&Path>) -> (i32, Option<crate::seal::Admitted>) {
     let prop = match read_proposal(proposal) {
         Ok(p) => p,
         Err(e) => {
@@ -514,11 +522,15 @@ pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
     let mut gaps = Vec::new();
     let all: Vec<PathBuf> = policy_files.iter().chain(&candidate_files).cloned().collect();
     referential_closure(&all, &blocks, &mut early);
+    let baseline = show(prop.get("baseline"));
+    if baseline != "none" {
+        return against_baseline(&prop, &profile, &baseline, snapshots, &policy_files, &candidate_files, &blocks, &mut early, gaps);
+    }
     let Some(anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else { return (1, None) };
 
     // The closure judges the proposal, so construction establishes it first (SM-4). If any part of
     // the closure is refused, construction refuses the whole proposal and judges no candidate.
-    let (closure, mut result) = match settle(&policy_files, &blocks, &mut early, &Index::default(), true, &anchors) {
+    let (closure, mut result) = match settle(&policy_files, &blocks, &mut early, &Index::default(), true, &anchors, false) {
         Settled::Admitted(c, r) => (c, r),
         Settled::AnchorsMissing(reasons) => {
             println!("closure failure: the machine-block definition and the vocabulary must be admitted.");
@@ -768,10 +780,20 @@ pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
         return (1, None);
     }
 
-    let (index, mut result) = match settle(&candidate_files, &blocks, &mut early, &closure, false, &anchors) {
+    judge(&prop, &profile, &candidate_files, &blocks, &mut early, &closure, &anchors, &by_cond, policy_files.len(), gaps)
+}
+
+/// Judge the candidates against a closure that is already established.
+#[allow(clippy::too_many_arguments)]
+fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, closure: &Index, anchors: &Anchors, by_cond: &HashMap<String, String>, closure_count: usize, mut gaps: Vec<String>) -> (i32, Option<crate::seal::Admitted>) {
+    let against = show(prop.get("baseline")) != "none";
+    let (index, mut result) = match settle(candidate_files, blocks, early, closure, false, anchors, against) {
         Settled::Admitted(i, r) => (i, r),
         Settled::AnchorsMissing(_) => unreachable!("the closure holds both anchors"),
     };
+    if against {
+        baseline_checks(candidate_files, blocks, closure, &index, &mut result);
+    }
     // A read surface answers the four questions, one of them about a named artifact (IN-6, IN-11).
     let facilities = closure.get(&profile).and_then(|b| b.at(&["declaration", "facilities"])).map(|x| x.strs()).unwrap_or_default();
     if facilities.contains(&"inspection_read_surface") {
@@ -784,13 +806,14 @@ pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
         }
         if !open.is_empty() {
             let ro: Vec<PathBuf> = candidate_files.iter().filter(|f| blocks.get(*f).is_some_and(|b| kind_of(b) == "read_operation")).cloned().collect();
-            for f in if ro.is_empty() { &candidate_files } else { &ro } {
+            let targets: Vec<PathBuf> = if ro.is_empty() { candidate_files.to_vec() } else { ro };
+            for f in &targets {
                 add(&mut result, f, "read_surface_leaves_a_question_unanswered", "declaration.answers", format!("no admitted read operation answers {}", open.join(", ")));
             }
         }
     }
     // A placement uses only the roles its governing environment profile allows (NP-6).
-    for f in &candidate_files {
+    for f in candidate_files {
         let Some(b) = blocks.get(f) else { continue };
         if !ident(Some(b)).is_some_and(|i| index.contains(i)) || kind_of(b) != "placement" {
             continue;
@@ -807,8 +830,8 @@ pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
             }
         }
     }
-    let refused = report("\nproposal (the candidates the closure judges)", &candidate_files, &result, &by_cond, &mut gaps);
-    println!("\nclosure: {} admitted · proposal: {} candidates, {refused} refused", policy_files.len(), candidate_files.len());
+    let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps);
+    println!("\nclosure: {closure_count} admitted · proposal: {} candidates, {refused} refused", candidate_files.len());
     if !gaps.is_empty() {
         println!("conditions no admitted invariant names:");
         gaps.sort();
@@ -821,11 +844,93 @@ pub fn run(proposal: &Path) -> (i32, Option<crate::seal::Admitted>) {
     }
     let admitted = crate::seal::Admitted {
         all: index,
-        profile,
+        profile: profile.to_string(),
         vocabulary: anchors.vocabulary.clone(),
         proposal: show(prop.get("proposal")),
         baseline: show(prop.get("baseline")),
         proposed_by: show(prop.get("proposed_by")),
     };
     (0, Some(admitted))
+}
+
+/// The closure of a proposal against a baseline is the baseline itself: the governance in force
+/// (`4d` §12.1). Construction accepts the baseline snapshot first, and refuses the proposal when the
+/// baseline fails any check (SN-8, SN-9).
+#[allow(clippy::too_many_arguments)]
+fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Option<&Path>, policy_files: &[PathBuf], candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, gaps: Vec<String>) -> (i32, Option<crate::seal::Admitted>) {
+    let refuse = |why: String| {
+        println!("refused: {why}");
+        (1, None)
+    };
+    let Some(dir) = snapshots else {
+        return refuse(format!("the proposal names baseline {baseline}; give --snapshots <dir> so construction can read it"));
+    };
+    let snap = dir.join(baseline);
+    if let Err(why) = crate::seal::accept(&snap) {
+        return refuse(format!("baseline {baseline}: {why}"));
+    }
+    if !policy_files.is_empty() {
+        return refuse("a proposal against a baseline lists no policy: the baseline's admitted policy is the closure".into());
+    }
+    let (claimed, base) = match crate::seal::load(&snap) {
+        Ok(x) => x,
+        Err(why) => return refuse(format!("baseline {baseline}: {why}")),
+    };
+    if claimed != profile {
+        return refuse(format!("the proposal claims {profile}, and its baseline claims {claimed}"));
+    }
+    let Some(anchors) = anchors_in(profile, &base) else {
+        return refuse(format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
+    };
+    println!("closure (the baseline that judges the proposal)");
+    println!("  {} artifacts in force, from snapshot {baseline}", base.len());
+    let by_cond = invariants_by_condition(&base);
+    judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps)
+}
+
+/// Find the vocabulary and the machine-block definition among admitted artifacts.
+fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
+    let vocabulary = index.get(profile)?.str_at(&["declaration", "refers_to", "kind_vocabulary"])?.to_string();
+    let definers: Vec<&String> = index.iter()
+        .filter(|(_, b)| b.at(&["declaration", "defines"]).and_then(Value::as_map).is_some_and(|m| m.contains("machine_block")))
+        .map(|(i, _)| i).collect();
+    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary })
+}
+
+/// The checks only a baseline makes possible: a new version changes something (KV-8), and nothing
+/// names a superseded artifact (SU-5, SU-6).
+fn baseline_checks(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, base: &Index, index: &Index, result: &mut Findings) {
+    let earlier: HashSet<String> = base.iter().filter_map(|(_, b)| b.str_at(&["envelope", "governance", "supersedes"]).map(String::from)).collect();
+    let mut now: Vec<(String, String, PathBuf)> = Vec::new();
+    for f in candidate_files {
+        let Some(b) = blocks.get(f) else { continue };
+        let Some(id) = ident(Some(b)).filter(|i| index.contains(i)) else { continue };
+        let own = b.str_at(&["envelope", "governance", "supersedes"]);
+        if let Some(p) = own {
+            if let Some(pb) = base.get(p) {
+                if pb.get("declaration") == b.get("declaration") {
+                    add(result, f, "version_raised_without_semantic_change", "declaration", format!("{id} declares exactly what {p} declares, and a new version must change it"));
+                }
+            }
+            now.push((p.to_string(), id.to_string(), f.clone()));
+        }
+        let mut named = Vec::new();
+        identities_in(b, &mut named);
+        for n in named.iter().filter(|n| earlier.contains(*n) && Some(n.as_str()) != own) {
+            add(result, f, "reference_to_superseded_identity", "block", format!("names {n}, which the baseline already supersedes"));
+        }
+    }
+    let replaced: HashSet<&str> = now.iter().map(|(p, _, _)| p.as_str()).collect();
+    for (bid, b) in base.iter() {
+        if replaced.contains(bid.as_str()) || earlier.contains(bid) {
+            continue;
+        }
+        let mut named = Vec::new();
+        identities_in(b, &mut named);
+        for (p, succ, f) in &now {
+            if named.contains(p) && b.str_at(&["envelope", "governance", "supersedes"]) != Some(p.as_str()) {
+                add(result, f, "reference_to_superseded_identity", "block.envelope.governance.supersedes", format!("{bid} in the baseline still names {p}, which {succ} supersedes; propose its successor too"));
+            }
+        }
+    }
 }

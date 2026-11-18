@@ -47,10 +47,17 @@ fn kind_of(b: &Value) -> String {
 /// Build every leaf and the root. Return the root bytes and the leaves.
 fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
     let mut leaves = Vec::new();
+    // A superseded artifact stays a leaf, for the record and for inspection, and leaves every
+    // projection execution reads (SU-7).
+    let superseded_by: BTreeMap<String, String> = a.all.iter()
+        .filter_map(|(id, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str).map(|p| (p.to_string(), id.clone())))
+        .collect();
     let mut by_identity: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (id, block) in a.all.iter() {
         let bytes = canonical(block).map_err(|r| format!("{id} has no canonical form: {}", r.0))?;
-        by_identity.insert(id.clone(), (kind_of(block), digest(&bytes)));
+        if !superseded_by.contains_key(id) {
+            by_identity.insert(id.clone(), (kind_of(block), digest(&bytes)));
+        }
         leaves.push(Leaf { name: id.clone(), kind: "artifact", artifact_kind: Some(kind_of(block)), bytes });
     }
     let profile = a.all.get(&a.profile).ok_or("the claimed profile is not admitted")?;
@@ -111,6 +118,9 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
             let mut entry = vec![("type", s(&t)), ("name", s(&n)), ("digest", s(&d))];
             if let Some(k) = k {
                 entry.push(("kind", s(&k)));
+            }
+            if let Some(by) = superseded_by.get(&n) {
+                entry.push(("superseded_by", s(by)));
             }
             map(entry)
         }).collect())),
@@ -290,4 +300,21 @@ fn indent(v: &Value, depth: usize, out: &mut String) {
         }
         other => out.push_str(&String::from_utf8(canonical(other).unwrap_or_else(|_| format!("{other:?}").into_bytes())).unwrap_or_default()),
     }
+}
+
+/// Read an accepted snapshot back: its claimed profile and every artifact it holds, by identity.
+pub fn load(dir: &Path) -> Result<(String, Index), String> {
+    let root = from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+    let claimed = root.get("claimed_profile").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut all = Index::default();
+    for l in root.get("leaves").map(Value::list).unwrap_or(&[]) {
+        if l.get("type").and_then(Value::as_str) != Some("artifact") {
+            continue;
+        }
+        let name = l.get("name").and_then(Value::as_str).unwrap_or("");
+        let rel = leaf_path("artifact", name, l.get("kind").and_then(Value::as_str)).map_err(|r| r.0)?;
+        let value = from_canonical(&std::fs::read(dir.join(rel)).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+        all.insert(name.to_string(), value);
+    }
+    Ok((claimed, all))
 }

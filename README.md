@@ -24,6 +24,7 @@ invariant that refuses it. A condition that no invariant names is reported as a 
 cargo build --release
 target/release/construct <proposal.yaml>                    # admit or refuse
 target/release/construct <proposal.yaml> --seal ../snapshots   # and seal what it admits
+target/release/construct <change.yaml> --snapshots ../snapshots --seal ../snapshots   # against a baseline
 target/release/construct --accept ../snapshots/<identity>      # check a sealed snapshot
 target/release/construct --show ../snapshots/<identity> platform::PBPL_LOCAL_UNSIGNED_V0   # read one leaf
 ```
@@ -35,10 +36,28 @@ under the same kind folder and stem. `--show` checks a leaf's digest and prints 
 the bytes on disk stay canonical. Construction
 seals only a proposal it admits whole, and sealing the same proposal twice gives the same identity.
 
+## A change against a baseline
+
+A proposal that names `baseline: <identity>` changes a sealed snapshot. Construction finds that
+snapshot in `--snapshots`, accepts it first, and judges the change under its admitted policy: the
+governance in force. The proposal lists no policy, claims the baseline's profile, and lists only
+what changes. A changed artifact takes a new identity whose envelope `supersedes` the old one.
+Construction refuses:
+
+- an artifact the baseline already holds, unchanged (IDENTITY_UNIQUE) or changed (AMENDMENT_KEEPS_SEMANTICS);
+- a new version that declares exactly what it replaces (VERSION_FOLLOWS_MEANING);
+- anything that still names a superseded artifact (REFERENTIAL_CLOSURE);
+- a policy artifact. Policy change after genesis needs its own gate, still to be designed.
+
+The successor snapshot keeps each superseded artifact as a leaf marked `superseded_by`, and leaves
+it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/baseline_cases.py
+../pgc-ri2-construction/target/release/construct` runs these cases.
+
 ## Agreement with the reference checker
 
-`tools/check_lanes.py` in `pgc-ri2-transformation` reads the same rules. The two readers must give
-the same report for every proposal (TR-24). From `pgc-ri2-transformation`:
+`tools/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis proposals. The
+two readers must give the same report for every genesis proposal (TR-24). The checker refuses a
+proposal that names a baseline. From `pgc-ri2-transformation`:
 
 ```sh
 python3 -I tools/parity.py ../pgc-ri2-construction/target/release/construct
