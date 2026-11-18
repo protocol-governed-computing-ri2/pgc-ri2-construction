@@ -297,7 +297,9 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             for anchor in [&a.machine_block, &a.vocabulary] {
                 match file_of.iter().find(|(i, _)| i == anchor) {
                     Some((_, f)) => {
-                        for (c, p, d) in early.get(f).into_iter().flatten().chain(last.get(f).into_iter().flatten()) {
+                        let mut found: Vec<&Finding> = early.get(f).into_iter().flatten().chain(last.get(f).into_iter().flatten()).collect();
+                        found.sort();
+                        for (c, p, d) in found {
                             reasons.push(format!("{anchor} · {} · {c} {p}: {d}", named(c)));
                         }
                     }
@@ -308,7 +310,9 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             reasons.push("The first round found these refusals, before they spread:".into());
             for f in files {
                 let firsts = first.as_ref().and_then(|x| x.get(f));
-                for (c, p, d) in early.get(f).into_iter().flatten().chain(firsts.into_iter().flatten()) {
+                let mut found: Vec<&Finding> = early.get(f).into_iter().flatten().chain(firsts.into_iter().flatten()).collect();
+                found.sort();
+                for (c, p, d) in found {
                     reasons.push(format!("  {} · {} · {c} {p}: {d}", name(f), named(c)));
                 }
             }
@@ -472,7 +476,8 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
     println!("{title}");
     let mut refused = 0;
     for f in files {
-        let rs = refusals.get(f).cloned().unwrap_or_default();
+        let mut rs = refusals.get(f).cloned().unwrap_or_default();
+        rs.sort();
         println!("{}{}", if rs.is_empty() { "  ok      " } else { "  refused " }, name(f));
         refused += usize::from(!rs.is_empty());
         for (c, p, d) in rs {
