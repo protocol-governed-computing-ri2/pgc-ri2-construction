@@ -12,6 +12,7 @@
 //! proposal it admits whole.
 
 mod check;
+mod conditions;
 mod fields;
 mod record;
 mod seal;
