@@ -1,6 +1,7 @@
-//! `construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>] [--evidence <dir>]`: admit or refuse
-//! a proposal, and seal the admitted set into a snapshot. With `--evidence`, construction writes its
-//! determination record there, named by its digest. A proposal against a baseline needs `--snapshots`, where
+//! `construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir>]`: admit or refuse
+//! a proposal, and seal the admitted set into a snapshot. Every determination leaves a record (AI-14):
+//! construction writes it into the evidence folder, named by its digest, and refuses to judge a
+//! proposal without that folder. It never reads the folder (AI-15). A proposal against a baseline needs `--snapshots`, where
 //! construction finds the baseline by its identity.
 //! `construct --accept <snapshot-dir>`: check a sealed snapshot before anything runs against it.
 //! `construct --show <snapshot-dir> <name>`: print one leaf, found by its name, indented for people.
@@ -21,7 +22,7 @@ mod yaml;
 
 use std::path::Path;
 
-const USAGE: &str = "usage: construct <proposal.yaml> [--snapshots <dir>] [--seal <dir>] [--evidence <dir>]\n       construct --accept <snapshot-dir>\n       construct --show <snapshot-dir> <name>";
+const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir>]\n       construct --accept <snapshot-dir>\n       construct --show <snapshot-dir> <name>";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,14 +80,22 @@ fn options<'a>(rest: &[&'a str]) -> Option<Options<'a>> {
 }
 
 fn construct(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Path>, evidence: Option<&Path>) -> i32 {
+    let Some(dir) = evidence else {
+        println!("refused: give --evidence <dir>. Every determination leaves a record (AI-14)");
+        return 1;
+    };
     let mut det = record::Determination::default();
     let (code, state) = judge_and_seal(proposal, snapshots, seal_to, &mut det);
-    let Some(dir) = evidence else { return code };
     match det.write(dir, code, &state) {
-        Ok(id) => println!("recorded {id}"),
-        Err(why) => println!("no record: {why}"),
+        Ok(id) => {
+            println!("recorded {id}");
+            code
+        }
+        Err(why) => {
+            println!("refused: no record: {why}");
+            1
+        }
     }
-    code
 }
 
 /// Judge the proposal and seal what construction admits. Return the exit code and what the
