@@ -4,7 +4,8 @@ The machine side of RI-2 that decides what may exist. Construction reads a propo
 the closure that judges it, and admits or refuses each candidate. It seals an admitted proposal
 into a snapshot, and accepts a snapshot only after recomputing every digest from its bytes and
 running the composition rules again over its leaves.
-`pgc-ri2-snapshot-format/SPECIFICATION.md` fixes the snapshot's bytes.
+`pgc-ri2-snapshot/SPECIFICATION.md` fixes the snapshot's bytes. The inspector in that repository
+reads a sealed snapshot for tools and people.
 
 ## What it reads
 
@@ -15,20 +16,19 @@ only those files.
 ## Where its rules come from
 
 Construction holds no rule of its own. The claimed profile names the kind vocabulary. One
-constitution defines the machine block. Each kind contract defines its declarations. Each invariant
-names, in `refuses_when`, the condition it refuses. Construction finds each condition and names the
-invariant that refuses it. A condition that no invariant names is reported as a gap.
+constitution defines the machine block. Each kind contract defines its declarations. Each
+constitution row names, in `refuses_when`, the condition it refuses. Construction finds each
+condition and names the row that refuses it, as `<constitution>#<requirement>`. A condition that no
+row names is reported as a gap.
 
 ## Run it
 
 ```sh
 cargo build --release
-target/release/construct <proposal.yaml>                    # admit or refuse
-target/release/construct <proposal.yaml> --seal ../snapshots   # and seal what it admits
-target/release/construct <change.yaml> --snapshots ../snapshots --seal ../snapshots   # against a baseline
-target/release/construct <proposal.yaml> --seal ../snapshots --evidence ../evidence   # and write its record
-target/release/construct --accept ../snapshots/<identity>      # check a sealed snapshot
-target/release/construct --show ../snapshots/<identity> platform::PBPL_LOCAL_UNSIGNED_V0   # read one leaf
+target/release/construct <proposal.yaml> --evidence ../evidence                        # admit or refuse, and record it
+target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots     # and seal what it admits
+target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots   # against a baseline
+target/release/construct --accept ../snapshots/<identity>                               # check a sealed snapshot
 ```
 
 Each exits with status 0 on success, and 1 when it refuses anything or finds a gap. Each leaf's
@@ -60,8 +60,8 @@ it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/bas
 With `--evidence <dir>`, construction writes one determination record per proposal, as canonical
 JSON named by its digest (Architecture §10). The record holds exactly the fields
 `platform::PPCN_EVIDENCE_V0` defines, in its two classes. Its `subject_ref` is the proposal's
-digest, and its `governing_ref` is the claimed profile. Its results mark each invariant of the
-closure as holding or violated, and name each violation as `<artifact>#<condition>@<path>`. A
+digest, and its `governing_ref` is the claimed profile. Its results mark each row of the
+closure's constitutions as holding or violated, and name each violation as `<artifact>#<condition>@<path>`. A
 refusal gets as full a record as an admission. `tools/parity.py` checks each case's record against
 that definition.
 
@@ -84,7 +84,8 @@ python3 -I tools/parity.py ../pgc-ri2-construction/target/release/construct
 
 ## Dependencies
 
-`sha2` computes the SHA-256 that each proposal entry carries (GC-4). `pgc-ri2-snapshot-format`,
-by path, supplies the value model, the canonical form and the digest that sealing writes. The YAML
+`sha2` computes the SHA-256 that each proposal entry carries (GC-4). The crate `pgc-ri2-snapshot-format`, from
+`pgc-ri2-snapshot` by path, supplies the value model, the canonical form, the digest that sealing
+writes, and acceptance checks 1 to 5. The YAML
 subset reader is written here, so construction accepts exactly the syntax the checker accepts and
 refuses everything else.

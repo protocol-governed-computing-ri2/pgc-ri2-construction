@@ -13,5 +13,5 @@ path = "src/main.rs"
 # Declared need: each proposal entry carries the SHA-256 of its file, and construction refuses a
 # candidate whose bytes differ (GC-4). Nothing else in the standard library computes SHA-256.
 sha2 = "0.10"
-# Declared need: the canonical form and the digest that sealing writes (SPECIFICATION.md in that repository).
-pgc-ri2-snapshot-format = { path = "../pgc-ri2-snapshot-format" }
+# Declared need: the canonical form and the digest that sealing writes (SPECIFICATION.md in `pgc-ri2-snapshot`).
+pgc-ri2-snapshot-format = { path = "../pgc-ri2-snapshot/crates/format" }

@@ -4,12 +4,12 @@
 //! proposal without that folder. It never reads the folder (AI-15). A proposal against a baseline needs `--snapshots`, where
 //! construction finds the baseline by its identity.
 //! `construct --accept <snapshot-dir>`: check a sealed snapshot before anything runs against it.
-//! `construct --show <snapshot-dir> <name>`: print one leaf, found by its name, indented for people.
+//! The inspector (`inspect` in `pgc-ri2-snapshot`) reads a sealed snapshot for tools and people.
 //!
 //! Construction reads only the files the proposal lists, so nothing enters by discovery (GC-4).
 //! It establishes the closure first, and refuses the whole proposal when any part of the closure is
-//! refused (SM-4). For each refusal it names the condition, then the invariant whose `refuses_when`
-//! holds that condition. A condition no invariant names is reported as a gap. It seals only a
+//! refused (SM-4). For each refusal it names the condition, then the constitution row whose
+//! `refuses_when` holds that condition. A condition no row names is reported as a gap. It seals only a
 //! proposal it admits whole.
 
 mod check;
@@ -22,7 +22,7 @@ mod yaml;
 
 use std::path::Path;
 
-const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir>]\n       construct --accept <snapshot-dir>\n       construct --show <snapshot-dir> <name>";
+const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir>]\n       construct --accept <snapshot-dir>";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,16 +31,6 @@ fn main() {
         ["--accept", dir] => match seal::accept(Path::new(dir)) {
             Ok(summary) => {
                 println!("{summary}");
-                0
-            }
-            Err(why) => {
-                println!("refused: {why}");
-                1
-            }
-        },
-        ["--show", dir, name] => match seal::show(Path::new(dir), name) {
-            Ok(text) => {
-                print!("{text}");
                 0
             }
             Err(why) => {

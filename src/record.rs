@@ -18,9 +18,9 @@ pub struct Determination {
     pub claimed: String,
     /// Each policy artifact in force, with its authority.
     pub closure: Vec<(String, String)>,
-    /// Each invariant the closure supplies.
+    /// Each constitution row the closure supplies, as `<constitution>#<requirement>`.
     pub rules: Vec<String>,
-    /// Each violation, under the invariant that names it.
+    /// Each violation, under the row that names it.
     pub violations: Vec<(String, String)>,
     pub closure_failed: bool,
     started: Instant,
@@ -65,7 +65,7 @@ impl Determination {
         for inv in named {
             let found: Vec<Value> = self.violations.iter().filter(|(i, _)| i == inv).map(|(_, v)| s(v)).collect();
             let result = if found.is_empty() { "holds" } else { "violated" };
-            results.push(map(vec![("invariant", s(inv)), ("result", s(result)), ("violations", Value::List(found))]));
+            results.push(map(vec![("rule", s(inv)), ("result", s(result)), ("violations", Value::List(found))]));
         }
         let closure = self.closure.iter().map(|(e, a)| map(vec![("element", s(e)), ("authority", s(a))])).collect();
         let determinative = map(vec![

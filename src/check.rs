@@ -1,6 +1,6 @@
 //! Construction's admission: read a proposal, establish its closure, then judge its candidates.
-//! The rules live in the artifacts. This code finds each condition, and the invariant whose
-//! `refuses_when` names it is the rule that refuses.
+//! The rules live in the artifacts. This code finds each condition, and the constitution row whose
+//! `refuses_when` names it is the rule that refuses. A row shows as `<constitution>#<requirement>`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -281,9 +281,9 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
     let mut last = Findings::new();
     loop {
         let Some(late) = check_round(&group, &admitted, &known, policy_allowed, a) else {
-            // Name the invariant behind each reason, from the invariants admitted so far (EN-12).
-            let by = invariants_by_condition(&admitted);
-            let named = |c: &str| by.get(c).cloned().unwrap_or_else(|| "GAP: no admitted invariant".into());
+            // Name the row behind each reason, from the constitutions admitted so far (EN-12).
+            let by = rows_by_condition(&admitted);
+            let named = |c: &str| by.get(c).cloned().unwrap_or_else(|| "GAP: no admitted row".into());
             let mut reasons = Vec::new();
             for anchor in [&a.machine_block, &a.vocabulary] {
                 match file_of.iter().find(|(i, _)| i == anchor) {
@@ -439,27 +439,42 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
             }
             if let Some(ids) = inv {
                 let who = ident(blocks.get(f)).map(String::from).unwrap_or_else(|| name(f));
-                for i in identities_in_text(ids) {
+                for i in rules_in_text(ids) {
                     det.violations.push((i, crate::record::violation(&who, &c, &p)));
                 }
             }
-            println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted invariant".into()));
+            println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted row".into()));
             println!("              {p}: {d}");
         }
     }
     refused
 }
 
-/// Each condition, with every invariant that names it, sorted and joined by ", ". Several invariants
-/// may name one condition, and a refusal under it violates each of them. An invariant with a title
-/// shows it beside its identity.
-fn invariants_by_condition(index: &Index) -> HashMap<String, String> {
+const CONSTITUTIONS: [&str; 2] = ["platform_constitution", "domain_constitution"];
+
+/// Each row of each constitution among `artifacts`, as `<constitution>#<requirement>`, with the row.
+fn rows_of<'a>(artifacts: impl Iterator<Item = (&'a String, &'a Value)>) -> Vec<(String, &'a Value)> {
+    let mut out = Vec::new();
+    for (i, b) in artifacts.filter(|(_, b)| CONSTITUTIONS.contains(&kind_of(b))) {
+        for row in b.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]) {
+            if let Some(r) = row.str_at(&["requirement"]) {
+                out.push((format!("{i}#{r}"), row));
+            }
+        }
+    }
+    out
+}
+
+/// Each condition, with every constitution row that names it, sorted and joined by ", ". Several
+/// rows may name one condition, and a refusal under it violates each of them. A row shows its title
+/// beside it.
+fn rows_by_condition(index: &Index) -> HashMap<String, String> {
     let mut by: HashMap<String, Vec<String>> = HashMap::new();
-    for (i, b) in index.iter().filter(|(_, b)| kind_of(b) == "platform_invariant") {
-        if let Some(c) = b.str_at(&["declaration", "refuses_when"]) {
-            let shown = match b.str_at(&["declaration", "title"]) {
-                Some(t) => format!("{i} ({t})"),
-                None => i.clone(),
+    for (at, row) in rows_of(index.iter()) {
+        if let Some(c) = row.str_at(&["refuses_when"]) {
+            let shown = match row.str_at(&["title"]) {
+                Some(t) => format!("{at} ({t})"),
+                None => at,
             };
             by.entry(c.to_string()).or_default().push(shown);
         }
@@ -470,10 +485,14 @@ fn invariants_by_condition(index: &Index) -> HashMap<String, String> {
     }).collect()
 }
 
-/// The identities in a shown list of invariants, leaving out their titles. A record names
-/// identities only.
-fn identities_in_text(shown: &str) -> Vec<String> {
-    shown.split([' ', ',', '(', ')']).filter(|t| is_identity(t)).map(String::from).collect()
+/// Whether a token names a row: a constitution's identity, `#`, and a requirement.
+fn is_rule(t: &str) -> bool {
+    t.split_once('#').is_some_and(|(i, r)| is_identity(i) && !r.is_empty())
+}
+
+/// The rows in a shown list, leaving out their titles. A record names rows only.
+fn rules_in_text(shown: &str) -> Vec<String> {
+    shown.split([' ', ',', '(', ')']).filter(|t| is_rule(t)).map(String::from).collect()
 }
 
 fn add(result: &mut Findings, f: &Path, c: &str, p: &str, d: String) {
@@ -535,10 +554,10 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
             println!("{}", reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n"));
             for r in &reasons {
                 let parts: Vec<&str> = r.split(" · ").collect();
-                if parts.len() > 2 && !identities_in_text(parts[1]).is_empty() {
+                if parts.len() > 2 && !rules_in_text(parts[1]).is_empty() {
                     let mut cp = parts[2].split_whitespace();
                     let (c, p) = (cp.next().unwrap_or(""), cp.next().unwrap_or("").trim_end_matches(':'));
-                    for i in identities_in_text(parts[1]) {
+                    for i in rules_in_text(parts[1]) {
                         det.violations.push((i, crate::record::violation(parts[0].trim(), c, p)));
                     }
                 }
@@ -548,7 +567,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
         }
     };
     closure_rules(&anchors, &policy_files, &blocks, &closure, &mut result);
-    let by_cond = invariants_by_condition(&closure);
+    let by_cond = rows_by_condition(&closure);
     (det.closure, det.rules) = closure_of(&closure, &anchors);
     let refused_policy = report("closure (the policy that judges the proposal)", &policy_files, &result, &by_cond, &mut gaps, &blocks, det);
     let profile_ok = closure.get(&profile).is_some_and(|b| kind_of(b) == "platform_profile");
@@ -584,7 +603,7 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
     let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
     println!("\nclosure: {closure_count} admitted · proposal: {} candidates, {refused} refused", candidate_files.len());
     if !gaps.is_empty() {
-        println!("conditions no admitted invariant names:");
+        println!("conditions no admitted row names:");
         gaps.sort();
         for g in &gaps {
             println!("  {g}");
@@ -630,11 +649,11 @@ pub fn composition_holds(claimed: &str, all: &Index) -> Vec<String> {
     anchors.proposed = candidates.iter().map(|f| blocks[f].clone()).collect();
     closure_rules(&anchors, &policy, &blocks, all, &mut result);
     whole_rules(&anchors, all, &candidates, &blocks, &mut result);
-    let by = invariants_by_condition(all);
+    let by = rows_by_condition(all);
     let mut out = Vec::new();
     for f in &files {
         for (c, p, d) in result.get(f).into_iter().flatten() {
-            out.push(format!("{} · {} · {c} {p}: {d}", f.display(), by.get(c).map(String::as_str).unwrap_or("GAP: no admitted invariant")));
+            out.push(format!("{} · {} · {c} {p}: {d}", f.display(), by.get(c).map(String::as_str).unwrap_or("GAP: no admitted row")));
         }
     }
     out
@@ -674,12 +693,12 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
     println!("  {} artifacts in force, from snapshot {baseline}", base.len());
-    let by_cond = invariants_by_condition(&base);
+    let by_cond = rows_by_condition(&base);
     judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det)
 }
 
 /// The closure a record names: each policy artifact in force, with its authority, and the
-/// invariants among them. A superseded artifact is no longer in force.
+/// rows of the constitutions among them. A superseded artifact is no longer in force.
 fn closure_of(index: &Index, anchors: &Anchors) -> (Vec<(String, String)>, Vec<String>) {
     let lane_of: HashMap<String, String> = index.get(&anchors.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).map(Value::list).unwrap_or(&[])
         .iter().map(|e| (show(e.get("kind")), show(e.get("lane")))).collect();
@@ -688,7 +707,8 @@ fn closure_of(index: &Index, anchors: &Anchors) -> (Vec<(String, String)>, Vec<S
         .filter(|(i, b)| !superseded.contains(i.as_str()) && lane_of.get(kind_of(b)).is_some_and(|l| POLICY_LANES.contains(&l.as_str())))
         .collect();
     let closure = in_force.iter().map(|(i, b)| ((*i).clone(), show(b.at(&["envelope", "governance", "authority"])))).collect();
-    let rules = in_force.iter().filter(|(_, b)| kind_of(b) == "platform_invariant").map(|(i, _)| (*i).clone()).collect();
+    let mut rules: Vec<String> = rows_of(in_force.iter().copied()).into_iter().map(|(at, _)| at).collect();
+    rules.sort();
     (closure, rules)
 }
 
