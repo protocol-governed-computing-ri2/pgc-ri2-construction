@@ -6,8 +6,11 @@
 //! arises for each subject, and each item of `each`, where `check` is false. `&&` and `||` evaluate
 //! left to right and stop early. Any other error stops construction as a fault: an error never
 //! passes a rule.
+//!
+//! `matches` accepts the pattern subset of RE2 that `pattern` defines. One evaluation runs at most
+//! `BUDGET` steps, and an evaluation that runs out is a fault.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -334,6 +337,7 @@ fn parse(text: &str) -> Result<Node, String> {
 
 /// What a condition can read, besides its own names.
 pub struct Ctx {
+    steps: Cell<u64>,
     admitted: V,
     globals: Vec<(String, V)>,
     by_kind: RefCell<HashMap<String, V>>,
@@ -426,6 +430,117 @@ fn references(decl: &V, skip: &V) -> Vec<V> {
     found.into_iter().map(|x| s(&x)).collect()
 }
 
+/// The most steps one evaluation may run.
+pub const BUDGET: u64 = 1_000_000;
+
+// The pattern subset of `matches`. A pattern is a search, as in RE2: it matches anywhere in the
+// text unless `^` and `$` anchor it. It holds literal characters, `.`, classes `[...]` with ranges
+// and `[^...]`, and the quantifiers `*`, `+` and `?`. Every pattern it accepts is valid RE2 with the
+// same meaning. Any other syntax is a fault.
+
+#[derive(Debug)]
+enum Atom {
+    Any,
+    Char(char),
+    Class(bool, Vec<(char, char)>),
+}
+
+const SPECIAL: &[char] = &['\\', '(', ')', '|', '{', '}'];
+
+fn pattern(p: &str) -> Result<(bool, bool, Vec<(Atom, char)>), String> {
+    let anchored_start = p.starts_with('^');
+    let anchored_end = p.ends_with('$') && !p.ends_with("\\$");
+    let chars: Vec<char> = p.chars().collect();
+    let body = &chars[usize::from(anchored_start)..chars.len() - usize::from(anchored_end)];
+    let shown = repr_str(p);
+    let (mut items, mut i) = (Vec::new(), 0);
+    while i < body.len() {
+        let c = body[i];
+        if SPECIAL.contains(&c) || c == '^' || c == '$' {
+            return Err(format!("the pattern {shown} uses {}, which the pattern subset leaves out", repr_str(&c.to_string())));
+        }
+        if "*+?".contains(c) {
+            return Err(format!("the pattern {shown} has a quantifier with nothing before it"));
+        }
+        let atom = if c == '[' {
+            let j = (i + 2..body.len()).find(|&j| body[j] == ']').ok_or(format!("the pattern {shown} leaves a class open"))?;
+            let mut inner = &body[i + 1..j];
+            let negate = inner.first() == Some(&'^');
+            if negate {
+                inner = &inner[1..];
+            }
+            let (mut ranges, mut k) = (Vec::new(), 0);
+            while k < inner.len() {
+                if SPECIAL.contains(&inner[k]) || inner[k] == '[' {
+                    return Err(format!("the pattern {shown} uses {} in a class, which the subset leaves out", repr_str(&inner[k].to_string())));
+                }
+                if k + 2 < inner.len() && inner[k + 1] == '-' {
+                    ranges.push((inner[k], inner[k + 2]));
+                    k += 3;
+                } else {
+                    ranges.push((inner[k], inner[k]));
+                    k += 1;
+                }
+            }
+            i = j + 1;
+            Atom::Class(negate, ranges)
+        } else if c == '.' {
+            i += 1;
+            Atom::Any
+        } else {
+            i += 1;
+            Atom::Char(c)
+        };
+        let mut quant = ' ';
+        if i < body.len() && "*+?".contains(body[i]) {
+            quant = body[i];
+            i += 1;
+        }
+        items.push((atom, quant));
+    }
+    Ok((anchored_start, anchored_end, items))
+}
+
+fn one(atom: &Atom, ch: char) -> bool {
+    match atom {
+        Atom::Any => ch != '\n',
+        Atom::Char(c) => ch == *c,
+        Atom::Class(negate, ranges) => ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi) != *negate,
+    }
+}
+
+fn match_at(items: &[(Atom, char)], k: usize, text: &[char], pos: usize, anchored_end: bool) -> bool {
+    let Some((atom, quant)) = items.get(k) else {
+        return pos == text.len() || !anchored_end;
+    };
+    match quant {
+        ' ' => pos < text.len() && one(atom, text[pos]) && match_at(items, k + 1, text, pos + 1, anchored_end),
+        '?' => (pos < text.len() && one(atom, text[pos]) && match_at(items, k + 1, text, pos + 1, anchored_end))
+            || match_at(items, k + 1, text, pos, anchored_end),
+        _ => {
+            let mut end = pos;
+            while end < text.len() && one(atom, text[end]) {
+                end += 1;
+            }
+            let low = pos + usize::from(*quant == '+');
+            (low..=end).rev().any(|stop| match_at(items, k + 1, text, stop, anchored_end))
+        }
+    }
+}
+
+fn matches(text: &V, p: &V) -> Result<bool, String> {
+    let V::Str(text) = text else {
+        return Err(format!("matches() needs text, found {}", short(text, 40)));
+    };
+    let V::Str(p) = p else {
+        return Err(format!("matches() needs a text pattern, found {}", short(p, 40)));
+    };
+    let (anchored_start, anchored_end, items) = pattern(p)?;
+    let text: Vec<char> = text.chars().collect();
+    let last = if anchored_start { 0 } else { text.len() };
+    Ok((0..=last).any(|s| match_at(&items, 0, &text, s, anchored_end)))
+}
+
 fn call(name: &str, a: &[V], ctx: &Ctx) -> Result<V, String> {
     let arg = |i: usize| a.get(i).cloned().ok_or_else(|| format!("{name}() takes more arguments"));
     Ok(match name {
@@ -487,6 +602,7 @@ fn call(name: &str, a: &[V], ctx: &Ctx) -> Result<V, String> {
             other => vec![other.clone()],
         }).collect())),
         "upper" => s(&st(&arg(0)?, "upper()")?.to_uppercase()),
+        "matches" => V::Bool(matches(&arg(0)?, &arg(1)?)?),
         "starts_with" => V::Bool(match (&arg(0)?, &arg(1)?) {
             (V::Str(x), V::Str(p)) => x.starts_with(&**p),
             (V::Str(_), other) => return Err(format!("starts_with() needs a string prefix, found {}", short(other, 40))),
@@ -518,6 +634,10 @@ fn call(name: &str, a: &[V], ctx: &Ctx) -> Result<V, String> {
 }
 
 fn eval(n: &Node, sc: &Rc<Env>, ctx: &Ctx) -> Result<V, String> {
+    ctx.steps.set(ctx.steps.get() + 1);
+    if ctx.steps.get() > BUDGET {
+        return Err(format!("the evaluation ran past its budget of {BUDGET} steps"));
+    }
     Ok(match n {
         Node::Lit(v) => v.clone(),
         Node::Var(x) => look(sc, ctx, x).ok_or_else(|| format!("unknown name {x}"))?,
@@ -704,6 +824,7 @@ pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Va
         ],
         admitted: all,
         by_kind: RefCell::new(HashMap::new()),
+        steps: Cell::new(0),
     }
 }
 
@@ -718,6 +839,7 @@ pub fn apply(rules: &[Rule], subjects: &[&Value], ctx: &Ctx) -> Result<Vec<(Stri
                     continue;
                 }
             }
+            ctx.steps.set(0);
             let x = from_value(subject);
             let fault = |e: String| format!("condition {} on {}: {e}", rule.condition, text_of(&get_path(&x, "envelope.identity")));
             let mut env = bind(&Rc::new(Env::Nil), "x", x.clone());
@@ -751,4 +873,37 @@ pub fn apply(rules: &[Rule], subjects: &[&Value], ctx: &Ctx) -> Result<Vec<(Stri
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run the shared cases in `tests/cel_cases.txt`. `tools/cel_cases.py` in
+    /// `pgc-ri2-transformation` runs the same file through the Python reader.
+    #[test]
+    fn shared_cases() {
+        let mut failed = Vec::new();
+        for line in include_str!("../tests/cel_cases.txt").lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.splitn(3, '\t');
+            let (want, expr, bindings) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            let globals = match crate::yaml::scalar(bindings).map(|v| from_value(&v)) {
+                Ok(V::Map(m)) => m.iter().cloned().collect(),
+                other => panic!("bindings {bindings} do not read as a mapping: {other:?}"),
+            };
+            let ctx = Ctx { steps: Cell::new(0), admitted: V::Map(Rc::new(vec![])), globals, by_kind: RefCell::new(HashMap::new()) };
+            let got = match parse(expr).and_then(|n| eval(&n, &Rc::new(Env::Nil), &ctx)).and_then(truth) {
+                Ok(true) => "true",
+                Ok(false) => "false",
+                Err(_) => "fault",
+            };
+            if got != want {
+                failed.push(format!("{expr}: expected {want}, got {got}"));
+            }
+        }
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    }
 }
