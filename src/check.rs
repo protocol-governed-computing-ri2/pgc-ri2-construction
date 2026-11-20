@@ -185,6 +185,7 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
     let kinds: HashSet<String> = entries.iter().map(|e| field(e, "kind")).collect();
     let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, "lane"))).collect();
     let registry: HashMap<String, String> = vocab.get("registry").map(Value::list).unwrap_or(&[]).iter().map(|e| (field(e, "kind"), field(e, "contract"))).collect();
+    let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior"));
     let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()) };
     let mut refusals = Findings::new();
     let block_rules = conditions::conditions_in(admitted, "block").unwrap_or_else(|e| fault(e));
@@ -195,8 +196,15 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
         fits_mapping(b, machine_block.get("fields").map(Value::map).unwrap_or(&Map::default()), "block", &run, &mut found);
         let kind_v = b.at(&["envelope", "kind"]);
         let kind = show(kind_v);
-        if !policy_allowed && lane_of.get(&kind).is_some_and(|l| POLICY_LANES.contains(&l.as_str())) {
-            rs.push(f3("proposal_carries_policy_artifact", "block.envelope.kind", format!("{kind} belongs to the {} lane, which judges the proposal", lane_of[&kind])));
+        // A proposal never carries the policy that judges it (NP-7, SN-7). Platform policy judges
+        // every lane, so a change never carries it. Domain policy judges domain behavior, so a change
+        // may carry it only when it carries no domain behavior: a domain arrives policy first.
+        let lane = lane_of.get(&kind).map(String::as_str);
+        if !policy_allowed && lane == Some("platform_policy") {
+            rs.push(f3("proposal_carries_policy_artifact", "block.envelope.kind", format!("{kind} belongs to the platform_policy lane, which judges the proposal")));
+        }
+        if !policy_allowed && lane == Some("domain_policy") && carries_domain_behavior {
+            rs.push(f3("proposal_carries_policy_artifact", "block.envelope.kind", format!("{kind} belongs to the domain_policy lane, which judges the domain behavior this proposal also carries")));
         }
         // The conditions constitutions define for every block (the condition language).
         for (_, finding) in conditions::apply(&block_rules, &[b], &ctx).unwrap_or_else(|e| fault(e)) {
