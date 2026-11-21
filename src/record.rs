@@ -85,6 +85,7 @@ impl Determination {
             ("duration", s(&format!("{}ms", self.started.elapsed().as_millis()))),
             ("node", s("local")),
             ("recorder", s("construction")),
+            ("environment_readings", Value::List(vec![s(&pgc_ri2_conditions::evaluator())])),
         ]);
         map(vec![("determinative", determinative), ("observational", observational)])
     }

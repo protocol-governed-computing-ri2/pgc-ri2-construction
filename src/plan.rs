@@ -5,6 +5,10 @@
 //! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its
 //! address, keeps module digests as written, and writes `0` for none. The builder runs twice: once
 //! to collect the words, once to write the plan with their addresses.
+//!
+//! Each operation lists the actors declared in its namespace, for the interaction boundary. A side
+//! effect's import links to the one platform capability that declares it `serves` that import. The
+//! plan names the debug log and how many lines it keeps, so the runtime finds it without a scan.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +75,9 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
     let mut operations = Vec::new();
     for (ingress_id, ingress) in of_kind("transport_ingress") {
         let public = text(ingress, &["operation_identity"]);
+        let ns = ingress_id.split("::").next().unwrap_or("");
+        let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
+            .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
         let egress = one("transport_egress", &["operation_identity"], public)?;
         let workflow = one("workflow", &["intent"], text(ingress, &["intent"]))?;
         operations.push(map(vec![
@@ -79,6 +86,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             ("egress", match egress { Some((e, _)) => n.id(e)?, None => Value::Int(0) }),
             ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
             ("authorization", if decl(ingress, &["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
+            ("actors", Value::List(actors)),
         ]));
     }
     let mut workflows = Vec::new();
@@ -143,9 +151,11 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                             let [import] = imports.as_slice() else {
                                 return Err(format!("{component_id} imports {} host functions; the execution plan links one", imports.len()));
                             };
-                            let pbcs = format!("platform::PBCS_{}_V0", import.to_uppercase());
-                            let effect = live.get(&pbcs).ok_or_else(|| format!("{component_id} imports {import}, and the snapshot holds no {pbcs}"))?;
-                            h.push(("effect", map(vec![("capability", n.id(&pbcs)?), ("module", s(text(effect, &["binding", "component"])))])));
+                            let serving: Vec<_> = of_kind("platform_capability_side_effect").into_iter().filter(|(_, b)| text(b, &["serves"]) == *import).collect();
+                            let [(pbcs, effect)] = serving.as_slice() else {
+                                return Err(format!("{component_id} imports {import}, and {} platform capabilities serve it; the execution plan needs one", serving.len()));
+                            };
+                            h.push(("effect", map(vec![("capability", n.id(pbcs)?), ("module", s(text(effect, &["binding", "component"])))])));
                             h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
                         }
                         map(h)
@@ -169,7 +179,18 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             ("classes", Value::List(classes)),
         ]));
     }
-    Ok(map(vec![("operations", Value::List(operations)), ("workflows", Value::List(workflows))]))
+    let debug_log = match of_kind("debug_log").as_slice() {
+        [] => Value::Int(0),
+        [(log_id, log)] => {
+            let keeps = match decl(log, &["kept", "keeps_lines"]) {
+                Some(Value::Int(k)) if *k > 0 => *k,
+                _ => return Err(format!("{log_id} keeps no positive number of lines")),
+            };
+            map(vec![("log", n.id(log_id)?), ("keeps", Value::Int(keeps))])
+        }
+        more => return Err(format!("{} debug logs are in force; the execution plan names one", more.len())),
+    };
+    Ok(map(vec![("debug_log", debug_log), ("operations", Value::List(operations)), ("workflows", Value::List(workflows))]))
 }
 
 /// The `addresses` and `execution_plan` projections of the artifacts in force.
