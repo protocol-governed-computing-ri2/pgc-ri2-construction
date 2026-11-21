@@ -1,0 +1,191 @@
+//! The tokenized snapshot (D21): the `addresses` and `execution_plan` projections, as
+//! `platform::PPPJ_ADDRESSES_V0` and `platform::PPPJ_EXECUTION_PLAN_V0` define them.
+//!
+//! Each admitted identity that nothing supersedes gets an address from 1, in sorted order. Each word
+//! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its
+//! address, keeps module digests as written, and writes `0` for none. The builder runs twice: once
+//! to collect the words, once to write the plan with their addresses.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fields::Index;
+use crate::value::{Map, Value};
+
+/// The first word address. Identities take the addresses below it.
+const WORDS: i64 = 100_001;
+
+fn map(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Map(Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
+}
+
+fn s(x: &str) -> Value {
+    Value::Str(x.to_string())
+}
+
+struct Names {
+    ids: BTreeMap<String, i64>,
+    words: BTreeMap<String, i64>,
+    seen: BTreeSet<String>,
+    collecting: bool,
+}
+
+impl Names {
+    fn id(&self, identity: &str) -> Result<Value, String> {
+        self.ids.get(identity).map(|a| Value::Int(*a)).ok_or_else(|| format!("the execution plan names {identity}, which the snapshot does not hold in force"))
+    }
+    fn word(&mut self, w: &str) -> Value {
+        if self.collecting {
+            self.seen.insert(w.to_string());
+            Value::Int(0)
+        } else {
+            Value::Int(self.words[w])
+        }
+    }
+}
+
+fn kind(b: &Value) -> &str {
+    b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("")
+}
+
+fn decl<'a>(b: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut full = vec!["declaration"];
+    full.extend_from_slice(path);
+    b.at(&full)
+}
+
+fn text<'a>(b: &'a Value, path: &[&str]) -> &'a str {
+    decl(b, path).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Build the plan once. `live` holds the artifacts in force, by identity.
+fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, String> {
+    let of_kind = |k: &str| live.iter().filter(move |(_, b)| kind(b) == k).map(|(i, b)| (*i, *b)).collect::<Vec<_>>();
+    let one = |k: &str, field: &[&str], value: &str| -> Result<Option<(&String, &Value)>, String> {
+        let found: Vec<_> = of_kind(k).into_iter().filter(|(_, b)| text(b, field) == value).collect();
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(Some(found[0])),
+            _ => Err(format!("{} {k} artifacts have {} {value}; the execution plan needs one", found.len(), field.join("."))),
+        }
+    };
+    let mut operations = Vec::new();
+    for (ingress_id, ingress) in of_kind("transport_ingress") {
+        let public = text(ingress, &["operation_identity"]);
+        let egress = one("transport_egress", &["operation_identity"], public)?;
+        let workflow = one("workflow", &["intent"], text(ingress, &["intent"]))?;
+        operations.push(map(vec![
+            ("operation", n.word(public)),
+            ("ingress", n.id(ingress_id)?),
+            ("egress", match egress { Some((e, _)) => n.id(e)?, None => Value::Int(0) }),
+            ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
+            ("authorization", if decl(ingress, &["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
+        ]));
+    }
+    let mut workflows = Vec::new();
+    for (workflow_id, workflow) in of_kind("workflow") {
+        let intent_id = text(workflow, &["intent"]);
+        let Some(intent) = live.get(&intent_id.to_string()) else {
+            return Err(format!("{workflow_id} serves {intent_id}, which the snapshot does not hold in force"));
+        };
+        let operation = text(intent, &["operation"]).to_string();
+        let ns = workflow_id.split("::").next().unwrap_or("");
+        let inputs: Vec<Value> = decl(intent, &["inputs"]).and_then(Value::as_map).map(|m| m.keys().map(String::from).collect::<Vec<_>>()).unwrap_or_default()
+            .iter().map(|i| n.word(i)).collect();
+        let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
+        let mut steps = Vec::new();
+        for step in steps_in {
+            let contract_id = step.str_at(&["contract"]).unwrap_or("");
+            let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
+            let step_inputs: Vec<Value> = step.get("inputs").map(Value::list).unwrap_or(&[]).iter().map(|i| -> Result<Value, String> {
+                let from = i.str_at(&["from"]).unwrap_or("");
+                Ok(map(vec![
+                    ("input", n.word(i.str_at(&["input"]).unwrap_or(""))),
+                    ("from", if from == "request" { Value::Int(0) } else { n.id(from)? }),
+                    ("field", n.word(i.str_at(&["field"]).unwrap_or(""))),
+                ]))
+            }).collect::<Result<_, _>>()?;
+            let on: Vec<Value> = step.get("on").map(Value::list).unwrap_or(&[]).iter().map(|o| -> Result<Value, String> {
+                let outcome = n.word(o.str_at(&["outcome"]).unwrap_or(""));
+                Ok(match o.get("next") {
+                    Some(Value::Str(next)) => map(vec![("outcome", outcome), ("next", n.id(next)?)]),
+                    other => map(vec![("outcome", outcome), ("end", n.word(other.and_then(|v| v.str_at(&["end"])).unwrap_or("")))]),
+                })
+            }).collect::<Result<_, _>>()?;
+            let checks = decl(contract, &["blocks"]).map(Value::strs).unwrap_or_default().contains(&"check");
+            let handler = if checks {
+                let mut rules = Vec::new();
+                for (c_id, c) in of_kind("domain_constitution").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::"))) {
+                    for cond in decl(c, &["conditions"]).map(Value::list).unwrap_or(&[]) {
+                        if cond.str_at(&["over"]) == Some("request") && cond.str_at(&["operation"]) == Some(operation.as_str()) {
+                            rules.push(map(vec![("constitution", n.id(c_id)?), ("condition", n.word(cond.str_at(&["condition"]).unwrap_or("")))]));
+                        }
+                    }
+                }
+                map(vec![("check", Value::List(rules))])
+            } else {
+                let realizing: Vec<_> = ["domain_capability_transform", "domain_capability_side_effect"].iter()
+                    .flat_map(|k| of_kind(k)).filter(|(_, b)| text(b, &["realizes"]) == contract_id).collect();
+                if realizing.len() > 1 {
+                    return Err(format!("{} components realize {contract_id}; the execution plan needs one", realizing.len()));
+                }
+                match realizing.first() {
+                    None => map(vec![("component", Value::Int(0))]),
+                    Some((component_id, component)) => {
+                        let binding = one("runtime_binding", &["capability"], component_id)?;
+                        let module = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
+                        let mut h = vec![
+                            ("component", n.id(component_id)?),
+                            ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
+                            ("module", s(&module)),
+                        ];
+                        if kind(component) == "domain_capability_side_effect" {
+                            let imports = decl(component, &["imports"]).map(Value::strs).unwrap_or_default();
+                            let [import] = imports.as_slice() else {
+                                return Err(format!("{component_id} imports {} host functions; the execution plan links one", imports.len()));
+                            };
+                            let pbcs = format!("platform::PBCS_{}_V0", import.to_uppercase());
+                            let effect = live.get(&pbcs).ok_or_else(|| format!("{component_id} imports {import}, and the snapshot holds no {pbcs}"))?;
+                            h.push(("effect", map(vec![("capability", n.id(&pbcs)?), ("module", s(text(effect, &["binding", "component"])))])));
+                            h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
+                        }
+                        map(h)
+                    }
+                }
+            };
+            steps.push(map(vec![("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
+        }
+        let first = steps_in.first().and_then(|s| s.str_at(&["contract"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
+        let classes: Vec<Value> = match one("transport_egress", &["intent"], intent_id)? {
+            Some((_, e)) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
+                .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect(),
+            None => Vec::new(),
+        };
+        workflows.push(map(vec![
+            ("workflow", n.id(workflow_id)?),
+            ("intent", n.id(intent_id)?),
+            ("inputs", Value::List(inputs)),
+            ("first", n.id(first)?),
+            ("steps", Value::List(steps)),
+            ("classes", Value::List(classes)),
+        ]));
+    }
+    Ok(map(vec![("operations", Value::List(operations)), ("workflows", Value::List(workflows))]))
+}
+
+/// The `addresses` and `execution_plan` projections of the artifacts in force.
+pub fn projections(all: &Index, in_force: &BTreeSet<String>) -> Result<(Value, Value), String> {
+    let live: BTreeMap<&String, &Value> = all.iter().filter(|(i, _)| in_force.contains(*i)).collect();
+    if live.len() as i64 >= WORDS {
+        return Err("the snapshot holds so many identities that they reach the word range".into());
+    }
+    let ids: BTreeMap<String, i64> = live.keys().enumerate().map(|(k, i)| ((*i).clone(), k as i64 + 1)).collect();
+    let mut names = Names { ids, words: BTreeMap::new(), seen: BTreeSet::new(), collecting: true };
+    build(&live, &mut names)?;
+    names.words = names.seen.iter().enumerate().map(|(k, w)| (w.clone(), WORDS + k as i64)).collect();
+    names.collecting = false;
+    let plan = build(&live, &mut names)?;
+    let mut rows: Vec<Value> = names.ids.iter().map(|(i, a)| map(vec![("address", Value::Int(*a)), ("name", s(i)), ("range", s("identity"))])).collect();
+    rows.sort_by_key(|r| if let Some(Value::Int(a)) = r.get("address") { *a } else { 0 });
+    rows.extend(names.words.iter().map(|(w, a)| map(vec![("address", Value::Int(*a)), ("name", s(w)), ("range", s("word"))])));
+    Ok((Value::List(rows), plan))
+}

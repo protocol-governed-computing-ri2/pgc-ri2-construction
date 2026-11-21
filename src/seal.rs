@@ -61,6 +61,8 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
     let profile = a.all.get(&a.profile).ok_or("the claimed profile is not admitted")?;
     let selected: Vec<String> = profile.at(&["declaration", "projections"]).map(|p| p.strs().into_iter().map(String::from).collect()).unwrap_or_default();
     let mut store_index = false;
+    let in_force: std::collections::BTreeSet<String> = by_identity.keys().cloned().collect();
+    let tokenized = if selected.iter().any(|p| p == "addresses" || p == "execution_plan") { Some(crate::plan::projections(&a.all, &in_force)?) } else { None };
     for p in &selected {
         let value = match p.as_str() {
             // The artifact leaves are the canonical forms, so this projection adds no leaf of its own.
@@ -91,6 +93,8 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
                 rows.sort_by(|x, y| x.0.cmp(&y.0));
                 Value::List(rows.into_iter().map(|r| r.1).collect())
             }
+            "addresses" => tokenized.as_ref().map(|t| t.0.clone()).ok_or("no tokenized projections")?,
+            "execution_plan" => tokenized.as_ref().map(|t| t.1.clone()).ok_or("no tokenized projections")?,
             other => return Err(format!("the profile selects projection {other}, which construction cannot derive yet")),
         };
         let bytes = canonical(&value).map_err(|r| format!("projection {p} has no canonical form: {}", r.0))?;
