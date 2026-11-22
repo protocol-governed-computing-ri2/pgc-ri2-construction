@@ -1,0 +1,181 @@
+# Architecture — `pgc-ri2-construction`
+
+This document describes what this repository is, what it owns, and what it never does. Read it
+before any code. It assumes no prior familiarity with Protocol-Governed Computing.
+
+For how the RI-2 repositories compose, see `.github/ARCHITECTURE.md`.
+
+---
+
+## 1. What this repo is
+
+This is **what decides what may exist.** Construction reads a proposal, establishes the closure that
+judges it, and admits or refuses each candidate. It seals an admitted proposal into a snapshot, and
+accepts a sealed snapshot before anything runs against it.
+
+> Construction is the only gate between what people wrote and what the system is. It admits a
+> proposal whole, or it seals nothing.
+
+**What this repo is not.** It holds no rule. Every rule it applies comes from the artifacts in the
+closure. It runs no component, reads no evidence, and never talks to a running platform. It writes
+records, and never reads one back.
+
+## 2. Where it sits
+
+```
+   construction_proposals/                 ┌──────────────────────────────┐
+   (a platform or domain folder) ─────────▶│  construction ← YOU ARE HERE │
+     each entry: identity · file · sha256  │                              │
+                                           │  1  establish the closure    │
+   snapshots/<baseline> ──── accept ──────▶│  2  judge the candidates     │──▶ snapshots/<identity>
+   (for a change)                          │  3  seal, tokenize           │──▶ evidence/<digest>.json
+                                           └──────────────────────────────┘
+                                                        ▲
+                       pgc-ri2-snapshot: format · conditions
+```
+
+Notice what construction reads: **only the files the proposal lists, each checked against its
+digest.** Nothing enters by discovery. A change against a baseline adds one more input, the baseline
+snapshot, which construction accepts before it judges anything against it.
+
+## 3. The central idea: the closure first, then the candidates
+
+A proposal has two parts, and construction treats them in order.
+
+1. **The closure** is the claimed profile and every policy artifact. Construction admits it first.
+   When any part of the closure is refused, construction refuses the whole proposal, because a rule
+   from a refused artifact can judge nothing.
+2. **The candidates** are what the proposal asks to add. Construction judges each one under the
+   admitted closure.
+
+**Every rule comes from the closure.** The claimed profile names the kind vocabulary. One
+constitution defines the machine block. Each kind contract defines its declarations. Each
+constitution row names, in `refuses_when`, the condition it refuses. Construction evaluates each
+condition in the condition language, and names the row behind each refusal as
+`<constitution>#<requirement>`. A condition that no row names is reported as a gap, never silently
+applied.
+
+A change against a baseline works the same way, with the baseline's admitted policy as the closure.
+It lists only what changes. A changed artifact takes a new identity whose envelope `supersedes` the
+old one.
+
+## 4. Sealing and acceptance
+
+**Sealing is deterministic.** Each admitted artifact becomes one leaf in its canonical form. Each
+derived projection becomes a leaf too. The root describes the snapshot, and the digest of the root's
+bytes is the snapshot's identity. Sealing the same proposal twice gives the same identity.
+
+**Construction tokenizes the snapshot as it seals it.** The `addresses` projection gives every name
+an integer address. The `execution_plan` projection holds everything the runtime needs, in those
+addresses alone: each operation, its workflow, its steps, its rules, its modules and its actors.
+Both are leaves, so the identity covers them, and the runtime works nothing out.
+
+**Acceptance trusts no recorded value.** It recomputes every digest from the bytes, checks what the
+claimed profile requires, and runs the composition rules again over the leaves. A snapshot whose
+digests all agree still fails when an artifact breaks a rule.
+
+## 5. What it owns, and what it never does
+
+**It owns:**
+
+- **admission:** the closure, then the candidates, under the rules the closure supplies;
+- **the baseline rules:** a change may only add, supersede or refuse, and never keep a reference to
+  something it superseded;
+- **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
+- **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;
+- **the construction record:** one determination record for every proposal, admitted or refused.
+
+**It never:**
+
+- **holds a rule in code.** Code implements only construction's own steps and the field language.
+- **reads a file the proposal does not list**, or a file whose digest differs from the listed one.
+- **seals part of a proposal.** It admits a proposal whole, or writes no snapshot.
+- **runs a component or reads a record.** A runtime binding names a module by digest. Construction
+  admits the binding on its declaration alone.
+- **accepts a policy artifact in a change.** Policy change after genesis needs its own gate.
+
+## 6. Try it: admit the genesis, then watch a rule refuse
+
+```sh
+cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/local_unsigned
+../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml --evidence ../../evidence
+```
+
+```
+  ok      PBSC_LOCAL_UNSIGNED_V0.md
+  ok      PBST_LOCAL_UNSIGNED_V0.md
+  ok      PBUP_LOCAL_UNSIGNED_V0.md
+
+closure: 72 admitted · proposal: 16 candidates, 0 refused
+recorded 3d84f672…
+```
+
+Now run the planted defects through both readers:
+
+```sh
+python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
+  registry construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml verification/defects/PARITY_CASES_V0.json
+```
+
+```
+same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
+same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
+
+41 cases, 0 failed
+```
+
+### What just happened
+
+Each parity case plants one defect in a copy of the genesis, such as an admissibility table that
+lets a requester supply a rule. Construction must refuse it, name the row that refuses it, and give
+the same report as the reference checker, line for line. **Two independent readers of the same
+rules agree**, so neither reader's code can be quietly holding a rule of its own.
+
+## 7. Layout
+
+```
+src/
+    main.rs         the command surface: judge, seal, accept
+    check.rs        admission: the closure, the candidates, the baseline rules
+    fields.rs       the field language each kind contract uses
+    conditions.rs   the runner that applies each constitution's conditions
+    yaml.rs         the YAML subset the lane artifacts use, and nothing more
+    seal.rs         sealing and acceptance
+    plan.rs         tokenization: the addresses and execution plan projections
+    record.rs       the construction record
+    value.rs        the report printing both readers share
+tests/
+    cel_cases.txt   condition language cases, shared with the reference checker
+```
+
+## 8. Rules this repo enforces
+
+1. **Construction reads only what the proposal lists**, each file checked against its digest.
+2. **The closure is admitted first**, and a refused closure refuses the whole proposal.
+3. **Every rule comes from the closure.** A refusal names its constitution row, and an unnamed
+   condition is a gap.
+4. **Construction seals only what it admits whole**, and sealing is deterministic.
+5. **A change lists only what changes**, and a successor supersedes what it replaces.
+6. **Acceptance trusts no recorded value**, and runs the rules again.
+7. **Every proposal leaves a record**, and a refusal's record is as full as an admission's.
+8. **Construction never runs a component and never reads evidence.**
+9. **Construction and the reference checker give the same report** for every genesis proposal.
+
+## 9. How to know it works
+
+```sh
+cargo test
+cd ~/protocol-governed-computing-ri2 && bash .github/process/regression.sh
+```
+
+The regression runs three sets of planted defects against construction: parity, which compares it
+with the reference checker; the baseline cases, which test changes against a sealed snapshot; and
+the acceptance cases, which forge sealed snapshots that must fail. It then seals every proposal in
+order, and each sealed identity must match the one before.
+
+## 10. Where the architecture is explained
+
+- `pgc-ri2-transformation/doc/RI-2_ARCHITECTURE_DISCUSSION.md`: the spine, the determination
+  contract (Part III) and the platform policy lane (Part VI).
+- `pgc-ri2-snapshot/SPECIFICATION.md`: the bytes construction seals and acceptance checks.
+- `pgc-ri2-transformation/doc/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.

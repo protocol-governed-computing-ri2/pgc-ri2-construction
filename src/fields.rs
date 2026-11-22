@@ -1,0 +1,237 @@
+//! The field language: how a kind contract says what each field may hold (`PPKC_KIND_CONTRACT_V0`).
+
+use std::collections::HashSet;
+
+use crate::value::{repr, show, Map, Value};
+
+/// One way a value misfits its definition: (finding kind, path, detail).
+pub type Finding = (String, String, String);
+
+pub struct Run<'a> {
+    pub artifacts: &'a Index,
+    pub candidates: &'a HashSet<String>,
+    pub kinds: &'a HashSet<String>,
+    /// The declaration being checked, for `listed_in`.
+    pub root: Value,
+}
+
+/// Admitted artifacts by identity, in admission order.
+#[derive(Clone, Default)]
+pub struct Index {
+    pub order: Vec<String>,
+    pub blocks: std::collections::HashMap<String, Value>,
+}
+
+impl Index {
+    pub fn get(&self, id: &str) -> Option<&Value> {
+        self.blocks.get(id)
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.blocks.contains_key(id)
+    }
+    pub fn insert(&mut self, id: String, b: Value) {
+        if !self.blocks.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.blocks.insert(id, b);
+    }
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.order.iter().map(|i| (i, &self.blocks[i]))
+    }
+}
+
+pub fn is_identity(s: &str) -> bool {
+    match s.split_once("::") {
+        Some((ns, name)) => {
+            !ns.is_empty()
+                && ns.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
+        None => false,
+    }
+}
+
+fn is_requirement(s: &str) -> bool {
+    let (letters, rest) = match s.split_once('-') {
+        Some(p) => p,
+        None => return false,
+    };
+    if !(2..=3).contains(&letters.len()) || !letters.chars().all(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let tail = &rest[digits.len()..];
+    !digits.is_empty() && (tail.is_empty() || (tail.len() == 1 && tail.chars().all(|c| c.is_ascii_lowercase())))
+}
+
+fn is_word(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(char::is_whitespace)
+}
+
+fn is_digest(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+fn push(found: &mut Vec<Finding>, kind: &str, path: &str, detail: String) {
+    found.push((kind.into(), path.into(), detail));
+}
+
+pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Finding>) {
+    let h = d.get("holds").and_then(Value::as_str).unwrap_or("None");
+    let ok = match h {
+        "word" => value.as_str().is_some_and(is_word),
+        "text" => value.as_str().is_some_and(|s| !s.trim().is_empty() && !s.contains('\n')),
+        "number" => matches!(value, Value::Int(_)),
+        "yes_no" => matches!(value, Value::Bool(_)),
+        "identity" => value.as_str().is_some_and(is_identity),
+        "kind" => value.as_str().is_some_and(|s| run.kinds.contains(s)),
+        "digest" => value.as_str().is_some_and(is_digest),
+        "standard_requirement_id" => value.as_str().is_some_and(is_requirement),
+        "reference" => {
+            let ok = value.as_str().is_some_and(is_identity);
+            if let (true, Some(id)) = (ok, value.as_str()) {
+                let want: Vec<String> = match d.get("to_kind") {
+                    Some(Value::List(l)) => l.iter().map(|v| show(Some(v))).collect(),
+                    Some(v) => vec![show(Some(v))],
+                    None => vec!["any".into()],
+                };
+                match run.artifacts.get(id) {
+                    None if run.candidates.contains(id) => {
+                        push(found, "unresolved", path, format!("{id} was refused, so the index leaves it out"))
+                    }
+                    None => push(found, "unresolved", path, format!("{id} matches no identity")),
+                    Some(t) => {
+                        let tk = t.str_at(&["envelope", "kind"]).unwrap_or("");
+                        if !want.iter().any(|w| w == "any" || w == tk) {
+                            push(found, "misfit", path, format!("{id} is a {tk}, not a {}", want.join(" or ")));
+                        }
+                    }
+                }
+            }
+            ok
+        }
+        "one_of" => d.get("values").is_some_and(|vs| vs.list().contains(value)),
+        "fixed" => d.get("value") == Some(value),
+        "list" => {
+            let ok = value.as_list().is_some_and(|l| {
+                let min = match d.get("min_items") { Some(Value::Int(n)) => *n, _ => 0 };
+                l.len() as i64 >= min
+            });
+            if ok {
+                let mut item = Map::default();
+                for (k, v) in &d.map().0 {
+                    if !["holds", "of", "min_items", "required", "unique"].contains(&k.as_str()) {
+                        item.insert(k.clone(), v.clone());
+                    }
+                }
+                item.insert("holds".into(), d.get("of").cloned().unwrap_or(Value::Str("None".into())));
+                let item = Value::Map(item);
+                for (n, v) in value.list().iter().enumerate() {
+                    fits(v, &item, &format!("{path}[{n}]"), run, found);
+                }
+            }
+            ok
+        }
+        "mapping" => {
+            let ok = value.as_map().is_some();
+            if ok {
+                fits_mapping(value, d.get("fields").map(Value::map).unwrap_or(&Map::default()), path, run, found);
+            }
+            ok
+        }
+        "either" => {
+            // An option matches when the value has its shape. An unresolved reference inside a
+            // matching option is still a resolution finding, so it passes through.
+            let mut matched = Vec::new();
+            for opt in d.get("options").map(Value::list).unwrap_or(&[]) {
+                let mut sub = Vec::new();
+                fits(value, opt, path, run, &mut sub);
+                if sub.iter().all(|x| x.0 == "unresolved") {
+                    matched.push(sub);
+                }
+            }
+            let ok = matched.len() == 1;
+            if ok {
+                found.extend(matched.pop().unwrap());
+            }
+            ok
+        }
+        "field_definitions" => value
+            .as_map()
+            .is_some_and(|m| m.0.iter().all(|(_, x)| x.as_map().is_some_and(|xm| xm.contains("holds")))),
+        "kind_declaration" => true,
+        other => {
+            let shown = if other == "None" { "None".to_string() } else { crate::value::repr_str(other) };
+            push(found, "misfit", path, format!("the definition uses an unknown holds {shown}"));
+            return;
+        }
+    };
+    if !ok {
+        push(found, "misfit", path, format!("{} does not fit {h}", repr(value)));
+        return;
+    }
+    if h == "list" {
+        if let Some(Value::Str(key)) = d.get("unique") {
+            let seen: Vec<Option<&Value>> = value.list().iter().filter(|v| v.as_map().is_some()).map(|v| v.get(key)).collect();
+            let mut dup: Vec<String> = Vec::new();
+            for v in &seen {
+                if seen.iter().filter(|w| *w == v).count() > 1 {
+                    let s = v.map(repr).unwrap_or_else(|| "None".into());
+                    if !dup.contains(&s) {
+                        dup.push(s);
+                    }
+                }
+            }
+            dup.sort();
+            for s in dup {
+                push(found, "misfit", path, format!("{key} {s} appears more than once"));
+            }
+        }
+    }
+    if h != "list" {
+        if let Some(Value::Str(target_path)) = d.get("listed_in") {
+            let mut target = Some(&run.root);
+            for part in target_path.split('.') {
+                target = target.and_then(|t| t.get(part));
+            }
+            let listed = match target {
+                Some(Value::Map(m)) => value.as_str().is_some_and(|s| m.contains(s)),
+                Some(Value::List(l)) => l.contains(value),
+                _ => false,
+            };
+            if !listed {
+                push(found, "misfit", path, format!("{} is not listed in {target_path}", repr(value)));
+            }
+        }
+    }
+}
+
+pub fn fits_mapping(value: &Value, fields: &Map, path: &str, run: &Run, found: &mut Vec<Finding>) {
+    for k in value.map().keys() {
+        if !fields.contains(k) {
+            push(found, "unowned", &format!("{path}.{k}"), "no definition owns this field".into());
+        }
+    }
+    for (k, d) in &fields.0 {
+        match value.get(k) {
+            Some(v) => fits(v, d, &format!("{path}.{k}"), run, found),
+            None if truthy(d.get("required")) => push(found, "missing", &format!("{path}.{k}"), "required field missing".into()),
+            None => {}
+        }
+    }
+}
+
+pub fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Int(i)) => *i != 0,
+        Some(Value::Str(s)) => !s.is_empty(),
+        Some(Value::List(l)) => !l.is_empty(),
+        Some(Value::Map(m)) => !m.0.is_empty(),
+    }
+}
