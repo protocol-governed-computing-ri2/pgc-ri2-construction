@@ -144,7 +144,7 @@ pub fn apply(rules: &[Rule], subjects: &[&Value], ctx: &Ctx) -> Result<Vec<(Stri
 mod tests {
     use super::*;
 
-    /// Run the shared cases in `tests/cel_cases.txt`. `tools/cel_cases.py` in
+    /// Run the shared cases in `tests/cel_cases.txt`. `tools/tests/cel_cases.py` in
     /// `pgc-ri2-transformation` runs the same file through the Python reader.
     #[test]
     fn shared_cases() {

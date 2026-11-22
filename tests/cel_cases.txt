@@ -1,6 +1,6 @@
 # The condition language's shared cases. Each line: what the expression gives (true, false or
 # fault), the expression, and its bindings as a flow mapping. Construction's tests read this file,
-# and so does tools/cel_cases.py in pgc-ri2-transformation, so both readers agree on each case.
+# and so does tools/tests/cel_cases.py in pgc-ri2-transformation, so both readers agree on each case.
 # The Collatz start rule
 true	start.matches('^ *[1-9][0-9]* *$')	{start: "7"}
 true	start.matches('^ *[1-9][0-9]* *$')	{start: " 7 "}

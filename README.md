@@ -52,7 +52,7 @@ Construction refuses:
 - a policy artifact. Policy change after genesis needs its own gate, still to be designed.
 
 The successor snapshot keeps each superseded artifact as a leaf marked `superseded_by`, and leaves
-it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/baseline_cases.py
+it out of every projection. From `pgc-ri2-transformation`, `python3 -I tools/tests/baseline_cases.py
 ../pgc-ri2-construction/target/release/construct` runs these cases.
 
 ## Construction records
@@ -62,24 +62,24 @@ JSON named by its digest (Architecture §10). The record holds exactly the field
 `platform::PPCN_EVIDENCE_V0` defines, in its two classes. Its `subject_ref` is the proposal's
 digest, and its `governing_ref` is the claimed profile. Its results mark each row of the
 closure's constitutions as holding or violated, and name each violation as `<artifact>#<condition>@<path>`. A
-refusal gets as full a record as an admission. `tools/parity.py` checks each case's record against
+refusal gets as full a record as an admission. `tools/checker/parity.py` checks each case's record against
 that definition.
 
 ## Acceptance against the claimed profile
 
 Acceptance checks what the claimed profile requires (`SPECIFICATION.md` §4.6). It runs the
 composition rules again over the leaves, so a snapshot whose digests all agree still fails when an
-artifact breaks a rule. From `pgc-ri2-transformation`, `python3 -I tools/acceptance_cases.py
+artifact breaks a rule. From `pgc-ri2-transformation`, `python3 -I tools/tests/acceptance_cases.py
 ../pgc-ri2-construction/target/release/construct` forges such snapshots and checks each refusal.
 
 ## Agreement with the reference checker
 
-`tools/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis proposals. The
+`tools/checker/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis proposals. The
 two readers must give the same report for every genesis proposal (TR-24). The checker refuses a
 proposal that names a baseline. From `pgc-ri2-transformation`:
 
 ```sh
-python3 -I tools/parity.py ../pgc-ri2-construction/target/release/construct
+python3 -I tools/checker/parity.py ../pgc-ri2-construction/target/release/construct
 ```
 
 ## Dependencies
