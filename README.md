@@ -26,8 +26,8 @@ cargo test
 
 ```sh
 target/release/construct <proposal.yaml> --evidence ../evidence
-target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots
-target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots
+target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --modules ../modules
+target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --modules ../modules
 target/release/construct --accept ../snapshots/<identity>
 ```
 
@@ -52,7 +52,7 @@ only those files, and refuses a file whose bytes differ from its digest.
 | Product | Where | Holds |
 |---|---|---|
 | Snapshot | `snapshots/<identity>/` | `root.json`, one leaf per artifact under `artifacts/<namespace>/<KIND>/<NAME>.json`, and the projections, including `addresses` and `execution_plan` |
-| Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE` defines |
+| Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE_ATTESTATION_PROVENANCE` defines |
 
 `pgc-ri2-snapshot/SPECIFICATION.md` fixes the snapshot's bytes. Sealing the same proposal twice
 gives the same identity, so nobody commits a snapshot: anyone can rebuild it from the proposal.

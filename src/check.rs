@@ -730,7 +730,9 @@ fn closure_of(index: &Index, anchors: &Anchors) -> (Vec<(String, String)>, Vec<S
     let in_force: Vec<(&String, &Value)> = index.iter()
         .filter(|(i, b)| !superseded.contains(i.as_str()) && lane_of.get(kind_of(b)).is_some_and(|l| POLICY_LANES.contains(&l.as_str())))
         .collect();
-    let closure = in_force.iter().map(|(i, b)| ((*i).clone(), show(b.at(&["envelope", "governance", "authority"])))).collect();
+    // Sorted, so the record names the same closure whatever order the proposal lists it in (GS-8).
+    let mut closure: Vec<(String, String)> = in_force.iter().map(|(i, b)| ((*i).clone(), show(b.at(&["envelope", "governance", "authority"])))).collect();
+    closure.sort();
     let mut rules: Vec<String> = rows_of(in_force.iter().copied()).into_iter().map(|(at, _)| at).collect();
     rules.sort();
     (closure, rules)
