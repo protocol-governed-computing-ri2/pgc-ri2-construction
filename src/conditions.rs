@@ -27,13 +27,16 @@ fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(String::from)
 }
 
-/// Every condition the admitted constitutions define for the point `over`, in admission order.
+/// Every condition the admitted constitutions and kind contracts define for the point `over`, in
+/// admission order. A kind contract's condition ranges over the kind the contract is for.
 pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> {
     let mut out = Vec::new();
     for (_, b) in admitted.iter() {
-        if b.at(&["envelope", "kind"]).and_then(Value::as_str) != Some("platform_constitution") {
+        let holder = b.at(&["envelope", "kind"]).and_then(Value::as_str);
+        if holder != Some("platform_constitution") && holder != Some("kind_contract") {
             continue;
         }
+        let contract_for = if holder == Some("kind_contract") { b.at(&["declaration", "contract_for"]).and_then(Value::as_str).map(String::from) } else { None };
         for c in b.at(&["declaration", "conditions"]).map(Value::list).unwrap_or(&[]) {
             if text(c, "over").as_deref() != Some(over) {
                 continue;
@@ -48,7 +51,7 @@ pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> 
                 lets.push((n.clone(), parse(&text(l, "value").unwrap_or_default()).map_err(|e| format!("condition {name}: let {n}: {e}"))?));
             }
             out.push(Rule {
-                kind: text(c, "kind"),
+                kind: contract_for.clone().or_else(|| text(c, "kind")),
                 lets,
                 when: expr("when")?,
                 each: expr("each")?,
