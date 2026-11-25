@@ -79,8 +79,8 @@ digests all agree still fails when an artifact breaks a rule.
 **It owns:**
 
 - **admission:** the closure, then the candidates, under the rules the closure supplies;
-- **the baseline rules:** a change may only add, supersede or refuse, and never keep a reference to
-  something it superseded;
+- **the baseline rules:** a change may add, amend or supersede, and never keep a reference to
+  something it superseded. After an amendment, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
 - **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;
 - **the construction record:** one determination record for every proposal, admitted or refused.
@@ -98,13 +98,13 @@ digests all agree still fails when an artifact breaks a rule.
 
 ```sh
 cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/local_unsigned
-../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml --evidence ../../evidence
+../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml --evidence ../../evidence
 ```
 
 ```
-  ok      PBSC_LOCAL_UNSIGNED_V0.md
-  ok      PBST_LOCAL_UNSIGNED_V0.md
-  ok      PBUP_LOCAL_UNSIGNED_V0.md
+  ok      PBSC_LOCAL_UNSIGNED.md
+  ok      PBST_LOCAL_UNSIGNED.md
+  ok      PBUP_LOCAL_UNSIGNED.md
 
 closure: 72 admitted · proposal: 16 candidates, 0 refused
 recorded 3d84f672…
@@ -114,12 +114,12 @@ Now run the planted defects through both readers:
 
 ```sh
 python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
-  registry construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml verification/defects/PARITY_CASES_V0.json
+  registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
 ```
-same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
-same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
+same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
+same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
 
 41 cases, 0 failed
 ```

@@ -1,4 +1,4 @@
-//! The field language: how a kind contract says what each field may hold (`PPKC_KIND_CONTRACT_V0`).
+//! The field language: how a kind contract says what each field may hold (`PPKC_KIND_CONTRACT`).
 
 use std::collections::HashSet;
 
@@ -34,6 +34,10 @@ impl Index {
             self.order.push(id.clone());
         }
         self.blocks.insert(id, b);
+    }
+    pub fn remove(&mut self, id: &str) {
+        self.order.retain(|i| i != id);
+        self.blocks.remove(id);
     }
     pub fn len(&self) -> usize {
         self.order.len()

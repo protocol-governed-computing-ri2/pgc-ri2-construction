@@ -255,21 +255,24 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             }
         }
     }
+    // Against a baseline, a candidate that keeps a baseline identity with another canonical form is
+    // an amendment: it replaces that artifact, and the new snapshot fixes its meaning (ID-5, SU-11,
+    // proposed v2). An identity repeated unchanged, or declared twice, is a second arrival (ID-4).
+    let amended: HashSet<String> = owners.iter()
+        .filter(|(id, fs)| against_baseline && fs.len() == 1 && base.get(id).is_some_and(|b| Some(b) != blocks.get(&fs[0])))
+        .map(|(id, _)| id.clone()).collect();
     for (id, fs) in &owners {
-        if fs.len() > 1 || base.contains(id) {
+        if (fs.len() > 1 || base.contains(id)) && !amended.contains(id) {
             for f in fs {
-                // Against a baseline, an identity kept with another canonical form is an amendment in
-                // disguise (SU-11, ID-5). An identity repeated unchanged is a second arrival (ID-4).
-                let changed = against_baseline && fs.len() == 1 && base.get(id).is_some_and(|b| Some(b) != blocks.get(f));
-                let finding = if changed {
-                    f3("identity_kept_while_canonical_form_changed", "block.envelope.identity", format!("{id} is in the baseline with another canonical form, and a change takes a new identity"))
-                } else {
-                    f3("two_candidates_declare_one_identity", "block.envelope.identity", id.clone())
-                };
-                early.entry(f.clone()).or_default().push(finding);
+                early.entry(f.clone()).or_default().push(f3("two_candidates_declare_one_identity", "block.envelope.identity", id.clone()));
             }
         }
     }
+    let mut kept = base.clone();
+    for id in &amended {
+        kept.remove(id);
+    }
+    let base = &kept;
     let file_of: Vec<(String, PathBuf)> = owners.iter().filter(|(i, fs)| fs.len() == 1 && !base.contains(i)).map(|(i, fs)| (i.clone(), fs[0].clone())).collect();
     let group: Vec<(PathBuf, Value)> = files.iter().filter_map(|f| blocks.get(f).map(|b| (f.clone(), b.clone()))).collect();
     let mut known: HashSet<String> = owners.iter().map(|(i, _)| i.clone()).collect();
@@ -603,7 +606,25 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         baseline_checks(candidate_files, blocks, closure, &index, &mut result);
     }
     whole_rules(anchors, &index, candidate_files, blocks, &mut result);
-    let refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
+    let mut refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
+    // A proposal that amends the baseline changes the package. Construction judges the whole
+    // resulting package again, under the policy it now holds, and refuses the proposal when any
+    // artifact no longer holds.
+    let amends = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).filter(|i| closure.contains(i)).count();
+    if against && refused == 0 && amends > 0 {
+        let broken = composition_holds(profile, &index);
+        println!("\nthe whole package, judged again after {amends} amendment(s)");
+        if broken.is_empty() {
+            println!("  ok      {} artifacts", index.len());
+        }
+        for b in &broken {
+            println!("  refused {b}");
+        }
+        if !broken.is_empty() {
+            det.closure_failed = true;
+            refused += broken.len();
+        }
+    }
     println!("\nclosure: {closure_count} admitted · proposal: {} candidates, {refused} refused", candidate_files.len());
     if !gaps.is_empty() {
         println!("conditions no admitted row names:");
@@ -724,8 +745,7 @@ fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
     (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new() })
 }
 
-/// The checks only a baseline makes possible: a new version changes something (KV-8), and nothing
-/// names a superseded artifact (SU-5, SU-6).
+/// The checks only a baseline makes possible: nothing names a superseded artifact (SU-5, SU-6).
 fn baseline_checks(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, base: &Index, index: &Index, result: &mut Findings) {
     let earlier: HashSet<String> = base.iter().filter_map(|(_, b)| b.str_at(&["envelope", "governance", "supersedes"]).map(String::from)).collect();
     let mut now: Vec<(String, String, PathBuf)> = Vec::new();
@@ -734,11 +754,6 @@ fn baseline_checks(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>
         let Some(id) = ident(Some(b)).filter(|i| index.contains(i)) else { continue };
         let own = b.str_at(&["envelope", "governance", "supersedes"]);
         if let Some(p) = own {
-            if let Some(pb) = base.get(p) {
-                if pb.get("declaration") == b.get("declaration") {
-                    add(result, f, "version_raised_without_semantic_change", "declaration", format!("{id} declares exactly what {p} declares, and a new version must change it"));
-                }
-            }
             now.push((p.to_string(), id.to_string(), f.clone()));
         }
         let mut named = Vec::new();

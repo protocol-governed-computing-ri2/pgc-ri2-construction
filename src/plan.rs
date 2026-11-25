@@ -1,5 +1,5 @@
 //! The tokenized snapshot (D21): the `addresses` and `execution_plan` projections, as
-//! `platform::PPPJ_ADDRESSES_V0` and `platform::PPPJ_EXECUTION_PLAN_V0` define them.
+//! `platform::PPPJ_ADDRESSES` and `platform::PPPJ_EXECUTION_PLAN` define them.
 //!
 //! Each admitted identity that nothing supersedes gets an address from 1, in sorted order. Each word
 //! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its

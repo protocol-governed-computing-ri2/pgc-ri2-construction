@@ -52,7 +52,7 @@ only those files, and refuses a file whose bytes differ from its digest.
 | Product | Where | Holds |
 |---|---|---|
 | Snapshot | `snapshots/<identity>/` | `root.json`, one leaf per artifact under `artifacts/<namespace>/<KIND>/<NAME>.json`, and the projections, including `addresses` and `execution_plan` |
-| Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE_V0` defines |
+| Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE` defines |
 
 `pgc-ri2-snapshot/SPECIFICATION.md` fixes the snapshot's bytes. Sealing the same proposal twice
 gives the same identity, so nobody commits a snapshot: anyone can rebuild it from the proposal.
@@ -60,12 +60,17 @@ gives the same identity, so nobody commits a snapshot: anyone can rebuild it fro
 ## A change against a baseline
 
 A proposal that names `baseline: <identity>` changes a sealed snapshot. It lists no policy, claims
-the baseline's profile, and lists only what changes. Construction refuses:
+the baseline's profile, and lists only what changes. An artifact keeps its identity when its meaning
+changes. A candidate that carries a baseline identity with another canonical form is an amendment,
+and replaces that artifact. Construction then judges the whole resulting package again, and refuses
+the proposal if any artifact no longer holds.
 
-- an artifact the baseline already holds, unchanged or changed;
-- a new version that does not declare exactly what it replaces;
+Construction refuses:
+
+- an artifact the baseline already holds, unchanged;
 - anything that still names a superseded artifact;
-- a policy artifact.
+- a policy artifact;
+- an amendment that breaks another artifact of the package.
 
 The successor snapshot keeps each superseded artifact as a leaf marked `superseded_by`, and leaves
 it out of every projection.
@@ -78,7 +83,7 @@ defect. From a platform folder:
 
 ```sh
 python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
-  registry construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml verification/defects/PARITY_CASES_V0.json
+  registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
 `tools/tests/baseline_cases.py` tests the baseline rules, and `tools/tests/acceptance_cases.py`
