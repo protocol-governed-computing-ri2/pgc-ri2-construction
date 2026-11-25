@@ -92,12 +92,15 @@ fn load(entries: &[Value], base: &Path, blocks: &mut HashMap<PathBuf, Value>, ea
             continue;
         }
         let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-        let found = yaml::blocks_in(&text);
+        // a generated `.yaml` file is its machine block, under comment lines; a person's `.md` file
+        // holds one fenced block among its prose
+        let generated = rel.ends_with(".yaml");
+        let found = if generated { vec![text.clone()] } else { yaml::blocks_in(&text) };
         if found.len() != 1 {
             e.push(f3("candidate_has_no_block_or_more_than_one", "file", format!("{} machine blocks", found.len())));
             continue;
         }
-        let b = yaml::read(&found[0], false).map_err(|err| format!("{rel} has an unreadable machine block: {err}"))?;
+        let b = yaml::read(&found[0], generated).map_err(|err| format!("{rel} has an unreadable machine block: {err}"))?;
         let declared = ident(Some(&b)).map(String::from);
         let id = show(c.get("identity"));
         if let Some(d) = declared.filter(|d| *d != id) {
