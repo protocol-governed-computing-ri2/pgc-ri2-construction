@@ -92,6 +92,9 @@ digests all agree still fails when an artifact breaks a rule.
   an amendment or a removal, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
 - **one head per system:** one successor of each snapshot in a system's chain;
+- **signing:** for a profile that asks for a signed manifest, construction signs each snapshot it
+  seals with `--sign`, and verifies each one it accepts against `--trust` (`SPECIFICATION.md` §5 in
+  `pgc-ri2-snapshot`);
 - **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;
 - **the construction record:** one determination record for every proposal, admitted or refused.
 

@@ -6,13 +6,29 @@
 //! from the bytes, and refuses the snapshot whole on the first mismatch (SN-8, SN-9).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, Map, Value, FORMAT};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, signature, Map, Value, FORMAT};
 
 use crate::fields::Index;
 
 /// What construction admitted, ready to seal.
+/// The operator key construction signs with (`--sign`), and the public key acceptance trusts
+/// (`--trust`, or else the signing key's own). Each is set once, from the command line.
+pub static SIGN: OnceLock<PathBuf> = OnceLock::new();
+pub static TRUST: OnceLock<String> = OnceLock::new();
+
+fn trusted() -> Result<String, String> {
+    if let Some(t) = TRUST.get() {
+        return Ok(t.clone());
+    }
+    match SIGN.get() {
+        Some(key) => signature::public_of(key),
+        None => Err("the claimed profile asks for a signed snapshot: give --trust <public key file>, or --sign <operator key file>".into()),
+    }
+}
+
 pub struct Admitted {
     pub all: Index,
     pub profile: String,
@@ -184,11 +200,22 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
 /// Seal into `<out>/<identity>/`. Write everything under a temporary name, then rename it, so a
 /// failure leaves no partial snapshot (GC-6). Return the identity.
 pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+    // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
+    // (A-7, A-15). Refuse before sealing anything when no key is given.
+    let signed = a.all.get(&a.profile).is_some_and(signature::required);
+    let key = match (signed, SIGN.get()) {
+        (true, None) => return Err(format!("{} asks for a signed snapshot: give --sign <operator key file>", a.profile)),
+        (true, Some(k)) => Some(k.clone()),
+        (false, _) => None,
+    };
     let (root, leaves) = build(a, modules)?;
     let id = digest(&root);
     let heads = one_head(a, out, &id)?;
     let target = out.join(&id);
     if target.exists() {
+        if let Some(k) = &key {
+            signature::sign(&target, k)?;
+        }
         accept(&target)?;
         return heads(&id);
     }
@@ -204,6 +231,9 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
+    if let Some(k) = &key {
+        signature::sign(&target, k)?;
+    }
     heads(&id)
 }
 
@@ -299,6 +329,9 @@ fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[St
         match item {
             // Integrity recomputed every digest from the leaf bytes above.
             "integrity_recomputed_from_constituent_bytes" => {}
+            // The operator signed the snapshot's identity, and the key that signed it is the one
+            // the verifier trusts (A-7, A-15).
+            signature::DISCHARGE => signature::verify(dir, &trusted()?)?,
             "composition_conformance_rules_pass" => {
                 let (_, all) = load(dir)?;
                 let refused = crate::check::composition_holds(claimed, &all);
