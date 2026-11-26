@@ -1,5 +1,5 @@
 //! The determination record construction writes for each proposal (Architecture §10). The record
-//! carries exactly the fields `platform::PPCN_EVIDENCE_V0` defines, in its two classes. Construction
+//! carries exactly the fields `platform::PPCN_EVIDENCE_ATTESTATION_PROVENANCE` defines, in its two classes. Construction
 //! fills a `Determination` while it judges, and turns it into one record at the end, so the
 //! consequence and the record stay one value.
 

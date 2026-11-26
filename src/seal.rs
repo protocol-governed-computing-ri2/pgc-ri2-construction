@@ -6,13 +6,29 @@
 //! from the bytes, and refuses the snapshot whole on the first mismatch (SN-8, SN-9).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, Map, Value, FORMAT};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, signature, Map, Value, FORMAT};
 
 use crate::fields::Index;
 
 /// What construction admitted, ready to seal.
+/// The operator key construction signs with (`--sign`), and the public key acceptance trusts
+/// (`--trust`, or else the signing key's own). Each is set once, from the command line.
+pub static SIGN: OnceLock<PathBuf> = OnceLock::new();
+pub static TRUST: OnceLock<String> = OnceLock::new();
+
+fn trusted() -> Result<String, String> {
+    if let Some(t) = TRUST.get() {
+        return Ok(t.clone());
+    }
+    match SIGN.get() {
+        Some(key) => signature::public_of(key),
+        None => Err("the claimed profile asks for a signed snapshot: give --trust <public key file>, or --sign <operator key file>".into()),
+    }
+}
+
 pub struct Admitted {
     pub all: Index,
     pub profile: String,
@@ -20,6 +36,9 @@ pub struct Admitted {
     pub proposal: String,
     pub baseline: String,
     pub proposed_by: String,
+    /// Each namespace the proposal changes that its baseline already holds. The baseline belongs to
+    /// that system's chain, so the new snapshot becomes its one successor there (RP7).
+    pub systems: Vec<String>,
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -42,21 +61,40 @@ fn kind_of(b: &Value) -> String {
     b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// Build every leaf and the root. Return the root bytes and the leaves.
-fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
-    let mut leaves = Vec::new();
-    // A superseded artifact stays a leaf, for the record and for inspection, and leaves every
-    // projection execution reads (SU-7).
-    let superseded_by: BTreeMap<String, String> = a.all.iter()
-        .filter_map(|(id, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str).map(|p| (p.to_string(), id.clone())))
-        .collect();
-    let mut by_identity: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (id, block) in a.all.iter() {
-        let bytes = canonical(block).map_err(|r| format!("{id} has no canonical form: {}", r.0))?;
-        if !superseded_by.contains_key(id) {
-            by_identity.insert(id.clone(), (kind_of(block), digest(&bytes)));
+/// The components the package binds in force, each as (leaf name, module digest). A runtime
+/// binding names its capability and the module's digest. A platform side effect names its own
+/// module in `binding.component`.
+pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String> {
+    let superseded: std::collections::BTreeSet<&str> = all.iter()
+        .filter_map(|(_, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str)).collect();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (id, b) in all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
+        let named = if kind_of(b) == "runtime_binding" {
+            b.at(&["declaration", "capability"]).and_then(Value::as_str).zip(b.at(&["declaration", "component", "digest"]).and_then(Value::as_str))
+        } else {
+            b.at(&["declaration", "binding", "component"]).and_then(Value::as_str).map(|d| (id.as_str(), d))
+        };
+        if let Some((name, d)) = named {
+            if let Some(other) = out.insert(name.to_string(), d.to_string()) {
+                if other != d {
+                    return Err(format!("{name} is bound to two modules, {other} and {d}"));
+                }
+            }
         }
-        leaves.push(Leaf { name: id.clone(), kind: "artifact", artifact_kind: Some(kind_of(block)), bytes });
+    }
+    Ok(out)
+}
+
+/// Derive each projection the claimed profile selects, from the admitted artifacts alone. Return the
+/// projection leaves and whether the profile selects the store index, which lists every other leaf.
+fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
+    let mut leaves = Vec::new();
+    let superseded: std::collections::BTreeSet<&str> = a.all.iter()
+        .filter_map(|(_, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str)).collect();
+    let mut by_identity: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (id, block) in a.all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
+        let bytes = canonical(block).map_err(|r| format!("{id} has no canonical form: {}", r.0))?;
+        by_identity.insert(id.clone(), (kind_of(block), digest(&bytes)));
     }
     let profile = a.all.get(&a.profile).ok_or("the claimed profile is not admitted")?;
     let selected: Vec<String> = profile.at(&["declaration", "projections"]).map(|p| p.strs().into_iter().map(String::from).collect()).unwrap_or_default();
@@ -100,6 +138,33 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
         let bytes = canonical(&value).map_err(|r| format!("projection {p} has no canonical form: {}", r.0))?;
         leaves.push(Leaf { name: p.clone(), kind: "projection", artifact_kind: None, bytes });
     }
+    Ok((leaves, store_index))
+}
+
+/// Build every leaf and the root. Return the root bytes and the leaves. Each component the package
+/// binds becomes a component leaf, its bytes read from `modules/<digest>.wasm` and checked against
+/// the digest its binding names (RP1).
+fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), String> {
+    let mut leaves = Vec::new();
+    for (name, d) in bound_components(&a.all)? {
+        let dir = modules.ok_or_else(|| format!("the package binds {name} to module {d}; give --modules <dir> so the snapshot can hold it"))?;
+        let bytes = std::fs::read(dir.join(format!("{d}.wasm"))).map_err(|_| format!("{name} is bound to module {d}, which {} lacks", dir.display()))?;
+        if digest(&bytes) != d {
+            return Err(format!("{name} is bound to module {d}, and the bytes under that name have digest {}", digest(&bytes)));
+        }
+        leaves.push(Leaf { name, kind: "component", artifact_kind: None, bytes });
+    }
+    // A superseded artifact stays a leaf, for the record and for inspection, and leaves every
+    // projection execution reads (SU-7).
+    let superseded_by: BTreeMap<String, String> = a.all.iter()
+        .filter_map(|(id, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str).map(|p| (p.to_string(), id.clone())))
+        .collect();
+    for (id, block) in a.all.iter() {
+        let bytes = canonical(block).map_err(|r| format!("{id} has no canonical form: {}", r.0))?;
+        leaves.push(Leaf { name: id.clone(), kind: "artifact", artifact_kind: Some(kind_of(block)), bytes });
+    }
+    let (projections, store_index) = projection_leaves(a)?;
+    leaves.extend(projections);
     if store_index {
         // Every other leaf by digest, with its size and type. It lists itself nowhere.
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
@@ -134,13 +199,25 @@ fn build(a: &Admitted) -> Result<(Vec<u8>, Vec<Leaf>), String> {
 
 /// Seal into `<out>/<identity>/`. Write everything under a temporary name, then rename it, so a
 /// failure leaves no partial snapshot (GC-6). Return the identity.
-pub fn seal(a: &Admitted, out: &Path) -> Result<String, String> {
-    let (root, leaves) = build(a)?;
+pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+    // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
+    // (A-7, A-15). Refuse before sealing anything when no key is given.
+    let signed = a.all.get(&a.profile).is_some_and(signature::required);
+    let key = match (signed, SIGN.get()) {
+        (true, None) => return Err(format!("{} asks for a signed snapshot: give --sign <operator key file>", a.profile)),
+        (true, Some(k)) => Some(k.clone()),
+        (false, _) => None,
+    };
+    let (root, leaves) = build(a, modules)?;
     let id = digest(&root);
+    let heads = one_head(a, out, &id)?;
     let target = out.join(&id);
     if target.exists() {
+        if let Some(k) = &key {
+            signature::sign(&target, k)?;
+        }
         accept(&target)?;
-        return Ok(id);
+        return heads(&id);
     }
     let tmp = out.join(format!(".{id}.partial"));
     let io = |e: std::io::Error| e.to_string();
@@ -154,7 +231,37 @@ pub fn seal(a: &Admitted, out: &Path) -> Result<String, String> {
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
-    Ok(id)
+    if let Some(k) = &key {
+        signature::sign(&target, k)?;
+    }
+    heads(&id)
+}
+
+/// Each system has one head (RP7). A snapshot that already holds a system's artifacts has at most
+/// one successor in that system's chain, which the store keeps in `successors/<baseline>/<system>`.
+/// Refuse a second, different successor before sealing anything: it would fork the chain. Sealing
+/// the same successor again changes nothing. A first seal on another system's snapshot, such as a
+/// domain's policy on the genesis, starts a chain and records nothing. Give the function that
+/// records the successors once the snapshot is sealed.
+fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<impl Fn(&str) -> Result<String, String>, String> {
+    let mut records = Vec::new();
+    for system in &a.systems {
+        let at = out.join("successors").join(&a.baseline).join(system);
+        match std::fs::read_to_string(&at) {
+            Ok(held) if held.trim() != id => {
+                return Err(format!("a second head: snapshot {} already leads to {} in the chain of {system}, and each system has one head (RP7)", a.baseline, held.trim()));
+            }
+            Ok(_) => {}
+            Err(_) => records.push(at),
+        }
+    }
+    Ok(move |id: &str| {
+        for at in &records {
+            std::fs::create_dir_all(at.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(at, id).map_err(|e| e.to_string())?;
+        }
+        Ok(id.to_string())
+    })
 }
 
 /// Check a sealed snapshot (SN-8): checks 1 to 5 of SPECIFICATION.md §4 come from the format
@@ -163,8 +270,48 @@ pub fn seal(a: &Admitted, out: &Path) -> Result<String, String> {
 pub fn accept(dir: &Path) -> Result<String, String> {
     let c = accept::check(dir)?;
     let pending = against_profile(dir, &c.claimed, &c.profile, &c.projections)?;
+    components_held(dir)?;
+    projections_rederived(dir, &c.claimed)?;
     let pending = if pending.is_empty() { String::new() } else { format!("; pending: {}", pending.join(", ")) };
     Ok(format!("accepted snapshot {}: {} leaves, claims {}{pending}", c.identity, c.leaves, c.claimed))
+}
+
+/// Each projection leaf equals the projection derived again from the artifact leaves. The source
+/// governs, so an edited projection is refused even when the root lists its new digest (PJ-8, PJ-9).
+fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
+    let (_, all) = load(dir)?;
+    let vocabulary = all.get(claimed).and_then(|p| p.at(&["declaration", "refers_to", "kind_vocabulary"])).and_then(Value::as_str)
+        .ok_or_else(|| format!("projections: {claimed} names no kind vocabulary"))?.to_string();
+    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new() };
+    let (derived, _) = projection_leaves(&a)?;
+    for l in derived {
+        let held = accept::leaf(dir, &l.name).map_err(|e| format!("projections: {e}"))?;
+        if held.bytes != l.bytes {
+            return Err(format!("projections: the {} leaf differs from the projection its artifact leaves give", l.name));
+        }
+    }
+    Ok(())
+}
+
+/// Every component the snapshot binds in force is a component leaf whose digest is the bound
+/// module's, so the runtime loads modules only from the accepted snapshot (RP1, RP2).
+fn components_held(dir: &Path) -> Result<(), String> {
+    let (_, all) = load(dir)?;
+    // A platform side effect's component leaf shares its name with its artifact leaf, so the root is
+    // read by type and name together.
+    let root = pgc_ri2_snapshot_format::from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+    let held: BTreeMap<String, String> = root.get("leaves").map(Value::list).unwrap_or(&[]).iter()
+        .filter(|l| l.get("type").and_then(Value::as_str) == Some("component"))
+        .map(|l| (l.get("name").and_then(Value::as_str).unwrap_or("").to_string(), l.get("digest").and_then(Value::as_str).unwrap_or("").to_string()))
+        .collect();
+    for (name, d) in bound_components(&all)? {
+        match held.get(&name) {
+            None => return Err(format!("components: {name} is bound to module {d}, and the snapshot holds no component leaf for it")),
+            Some(h) if *h != d => return Err(format!("components: {name} is bound to module {d}, and its component leaf holds {h}")),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Check the snapshot against what its claimed profile asks for. Every projection the profile
@@ -182,6 +329,9 @@ fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[St
         match item {
             // Integrity recomputed every digest from the leaf bytes above.
             "integrity_recomputed_from_constituent_bytes" => {}
+            // The operator signed the snapshot's identity, and the key that signed it is the one
+            // the verifier trusts (A-7, A-15).
+            signature::DISCHARGE => signature::verify(dir, &trusted()?)?,
             "composition_conformance_rules_pass" => {
                 let (_, all) = load(dir)?;
                 let refused = crate::check::composition_holds(claimed, &all);

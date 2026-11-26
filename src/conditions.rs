@@ -69,13 +69,13 @@ pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> 
 /// The names a condition reads, besides `x` and `it`.
 /// The conditions this construction's own code reports: the field language's, and those of its own
 /// steps. Every other condition is data in a constitution. Conditions read the list as `built_in`.
-const BUILT_IN: [&str; 17] = [
+const BUILT_IN: [&str; 15] = [
     "block_part_missing_or_unlisted", "candidate_declares_no_identity", "candidate_differs_from_proposal",
     "candidate_has_no_block_or_more_than_one", "declaration_field_not_defined_by_kind",
     "declaration_value_misfits_contract", "envelope_field_missing_or_unlisted", "envelope_value_misfits_definition",
-    "identity_kept_while_canonical_form_changed", "kind_absent_or_unregistered", "proposal_carries_policy_artifact",
+    "kind_absent_or_unregistered", "proposal_carries_policy_artifact",
     "reference_has_no_exact_match_in_index", "reference_to_superseded_identity", "transform_reaches_an_effecting_capability",
-    "two_candidates_declare_one_identity", "version_raised_without_semantic_change", "vocabulary_not_named_by_profile",
+    "two_candidates_declare_one_identity", "vocabulary_not_named_by_profile",
 ];
 
 pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Value]) -> Ctx {

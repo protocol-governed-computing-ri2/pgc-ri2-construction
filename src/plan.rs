@@ -1,5 +1,5 @@
 //! The tokenized snapshot (D21): the `addresses` and `execution_plan` projections, as
-//! `platform::PPPJ_ADDRESSES_V0` and `platform::PPPJ_EXECUTION_PLAN_V0` define them.
+//! `platform::PPPJ_ADDRESSES` and `platform::PPPJ_EXECUTION_PLAN` define them.
 //!
 //! Each admitted identity that nothing supersedes gets an address from 1, in sorted order. Each word
 //! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its
@@ -97,7 +97,9 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         };
         let operation = text(intent, &["operation"]).to_string();
         let ns = workflow_id.split("::").next().unwrap_or("");
-        let inputs: Vec<Value> = decl(intent, &["inputs"]).and_then(Value::as_map).map(|m| m.keys().map(String::from).collect::<Vec<_>>()).unwrap_or_default()
+        // the intent's inputs in sorted order, as its canonical leaf holds them, so a plan derived
+        // again from the leaves at acceptance gives the same bytes (PJ-8)
+        let inputs: Vec<Value> = decl(intent, &["inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default()
             .iter().map(|i| n.word(i)).collect();
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();

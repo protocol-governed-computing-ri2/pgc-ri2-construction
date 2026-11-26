@@ -65,6 +65,13 @@ old one.
 derived projection becomes a leaf too. The root describes the snapshot, and the digest of the root's
 bytes is the snapshot's identity. Sealing the same proposal twice gives the same identity.
 
+**Each system has one head (RP7).** A change that builds on a snapshot already holding its system's
+artifacts becomes that snapshot's successor in the system's chain. The store keeps the successor in
+`successors/<baseline>/<system>`. Construction refuses a second, different successor before it
+seals anything, because it would fork the chain. Sealing the same successor again changes nothing.
+A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain
+and records nothing.
+
 **Construction tokenizes the snapshot as it seals it.** The `addresses` projection gives every name
 an integer address. The `execution_plan` projection holds everything the runtime needs, in those
 addresses alone: each operation, its workflow, its steps, its rules, its modules and its actors.
@@ -79,9 +86,15 @@ digests all agree still fails when an artifact breaks a rule.
 **It owns:**
 
 - **admission:** the closure, then the candidates, under the rules the closure supplies;
-- **the baseline rules:** a change may only add, supersede or refuse, and never keep a reference to
-  something it superseded;
+- **the baseline rules:** a change may add, amend, supersede or remove, and never keep a reference
+  to something it superseded. A change lists what it removes in `removes`. Construction refuses a
+  removal the baseline lacks, a platform artifact, and an artifact the change also proposes. After
+  an amendment or a removal, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
+- **one head per system:** one successor of each snapshot in a system's chain;
+- **signing:** for a profile that asks for a signed manifest, construction signs each snapshot it
+  seals with `--sign`, and verifies each one it accepts against `--trust` (`SPECIFICATION.md` §5 in
+  `pgc-ri2-snapshot`);
 - **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;
 - **the construction record:** one determination record for every proposal, admitted or refused.
 
@@ -98,13 +111,13 @@ digests all agree still fails when an artifact breaks a rule.
 
 ```sh
 cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/local_unsigned
-../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml --evidence ../../evidence
+../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml --evidence ../../evidence
 ```
 
 ```
-  ok      PBSC_LOCAL_UNSIGNED_V0.md
-  ok      PBST_LOCAL_UNSIGNED_V0.md
-  ok      PBUP_LOCAL_UNSIGNED_V0.md
+  ok      PBSC_LOCAL_UNSIGNED.md
+  ok      PBST_LOCAL_UNSIGNED.md
+  ok      PBUP_LOCAL_UNSIGNED.md
 
 closure: 72 admitted · proposal: 16 candidates, 0 refused
 recorded 3d84f672…
@@ -114,12 +127,12 @@ Now run the planted defects through both readers:
 
 ```sh
 python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
-  registry construction_proposals/GENESIS_LOCAL_UNSIGNED_V0.yaml verification/defects/PARITY_CASES_V0.json
+  registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
 ```
-same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
-same      refused  GENESIS_LOCAL_UNSIGNED_V0  → EN-2
+same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
+same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
 
 41 cases, 0 failed
 ```
@@ -175,7 +188,7 @@ order, and each sealed identity must match the one before.
 
 ## 10. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/RI-2_ARCHITECTURE_DISCUSSION.md`: the spine, the determination
+- `pgc-ri2-transformation/doc/DESIGN.md`: the spine, the determination
   contract (Part III) and the platform policy lane (Part VI).
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the bytes construction seals and acceptance checks.
 - `pgc-ri2-transformation/doc/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.
