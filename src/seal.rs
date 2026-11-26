@@ -20,6 +20,9 @@ pub struct Admitted {
     pub proposal: String,
     pub baseline: String,
     pub proposed_by: String,
+    /// Each namespace the proposal changes that its baseline already holds. The baseline belongs to
+    /// that system's chain, so the new snapshot becomes its one successor there (RP7).
+    pub systems: Vec<String>,
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -183,10 +186,11 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
 pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
     let (root, leaves) = build(a, modules)?;
     let id = digest(&root);
+    let heads = one_head(a, out, &id)?;
     let target = out.join(&id);
     if target.exists() {
         accept(&target)?;
-        return Ok(id);
+        return heads(&id);
     }
     let tmp = out.join(format!(".{id}.partial"));
     let io = |e: std::io::Error| e.to_string();
@@ -200,7 +204,34 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
-    Ok(id)
+    heads(&id)
+}
+
+/// Each system has one head (RP7). A snapshot that already holds a system's artifacts has at most
+/// one successor in that system's chain, which the store keeps in `successors/<baseline>/<system>`.
+/// Refuse a second, different successor before sealing anything: it would fork the chain. Sealing
+/// the same successor again changes nothing. A first seal on another system's snapshot, such as a
+/// domain's policy on the genesis, starts a chain and records nothing. Give the function that
+/// records the successors once the snapshot is sealed.
+fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<impl Fn(&str) -> Result<String, String>, String> {
+    let mut records = Vec::new();
+    for system in &a.systems {
+        let at = out.join("successors").join(&a.baseline).join(system);
+        match std::fs::read_to_string(&at) {
+            Ok(held) if held.trim() != id => {
+                return Err(format!("a second head: snapshot {} already leads to {} in the chain of {system}, and each system has one head (RP7)", a.baseline, held.trim()));
+            }
+            Ok(_) => {}
+            Err(_) => records.push(at),
+        }
+    }
+    Ok(move |id: &str| {
+        for at in &records {
+            std::fs::create_dir_all(at.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(at, id).map_err(|e| e.to_string())?;
+        }
+        Ok(id.to_string())
+    })
 }
 
 /// Check a sealed snapshot (SN-8): checks 1 to 5 of SPECIFICATION.md §4 come from the format
@@ -221,7 +252,7 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
     let (_, all) = load(dir)?;
     let vocabulary = all.get(claimed).and_then(|p| p.at(&["declaration", "refers_to", "kind_vocabulary"])).and_then(Value::as_str)
         .ok_or_else(|| format!("projections: {claimed} names no kind vocabulary"))?.to_string();
-    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new() };
+    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new() };
     let (derived, _) = projection_leaves(&a)?;
     for l in derived {
         let held = accept::leaf(dir, &l.name).map_err(|e| format!("projections: {e}"))?;

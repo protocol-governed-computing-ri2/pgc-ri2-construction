@@ -643,8 +643,19 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         proposal: show(prop.get("proposal")),
         baseline: show(prop.get("baseline")),
         proposed_by: show(prop.get("proposed_by")),
+        systems: if against { systems_held(candidate_files, blocks, closure) } else { Vec::new() },
     };
     (0, Some(admitted))
+}
+
+/// Each namespace among the candidates that the baseline already holds, sorted.
+fn systems_held(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, closure: &Index) -> Vec<String> {
+    let held: HashSet<&str> = closure.order.iter().filter_map(|i| i.split_once("::").map(|(ns, _)| ns)).collect();
+    let mut out: Vec<String> = candidate_files.iter().filter_map(|f| ident(blocks.get(f)))
+        .filter_map(|i| i.split_once("::").map(|(ns, _)| ns.to_string())).filter(|ns| held.contains(ns.as_str())).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The rules that read the whole admitted set, beyond one artifact at a time.

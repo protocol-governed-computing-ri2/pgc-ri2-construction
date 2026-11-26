@@ -65,6 +65,13 @@ old one.
 derived projection becomes a leaf too. The root describes the snapshot, and the digest of the root's
 bytes is the snapshot's identity. Sealing the same proposal twice gives the same identity.
 
+**Each system has one head (RP7).** A change that builds on a snapshot already holding its system's
+artifacts becomes that snapshot's successor in the system's chain. The store keeps the successor in
+`successors/<baseline>/<system>`. Construction refuses a second, different successor before it
+seals anything, because it would fork the chain. Sealing the same successor again changes nothing.
+A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain
+and records nothing.
+
 **Construction tokenizes the snapshot as it seals it.** The `addresses` projection gives every name
 an integer address. The `execution_plan` projection holds everything the runtime needs, in those
 addresses alone: each operation, its workflow, its steps, its rules, its modules and its actors.
@@ -82,6 +89,7 @@ digests all agree still fails when an artifact breaks a rule.
 - **the baseline rules:** a change may add, amend or supersede, and never keep a reference to
   something it superseded. After an amendment, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
+- **one head per system:** one successor of each snapshot in a system's chain;
 - **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;
 - **the construction record:** one determination record for every proposal, admitted or refused.
 
