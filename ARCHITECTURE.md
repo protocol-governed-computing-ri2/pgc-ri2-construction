@@ -86,8 +86,10 @@ digests all agree still fails when an artifact breaks a rule.
 **It owns:**
 
 - **admission:** the closure, then the candidates, under the rules the closure supplies;
-- **the baseline rules:** a change may add, amend or supersede, and never keep a reference to
-  something it superseded. After an amendment, construction judges the whole package again;
+- **the baseline rules:** a change may add, amend, supersede or remove, and never keep a reference
+  to something it superseded. A change lists what it removes in `removes`. Construction refuses a
+  removal the baseline lacks, a platform artifact, and an artifact the change also proposes. After
+  an amendment or a removal, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
 - **one head per system:** one successor of each snapshot in a system's chain;
 - **acceptance:** the sixth check, which runs the composition rules again over a sealed snapshot;

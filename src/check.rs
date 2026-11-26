@@ -51,8 +51,15 @@ fn same_keys(m: &Map, want: &[&str]) -> bool {
 pub fn read_proposal(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let prop = yaml::read(&text, true)?;
-    if !prop.as_map().is_some_and(|m| same_keys(m, &PROPOSAL_FIELDS)) {
-        return Err(format!("a proposal holds exactly {}", PROPOSAL_FIELDS.join(", ")));
+    // a change against a baseline may also list the artifacts it removes (SU-8)
+    let removes = prop.as_map().is_some_and(|m| m.keys().any(|k| k == "removes"));
+    let want: Vec<&str> = PROPOSAL_FIELDS.iter().copied().chain(removes.then_some("removes")).collect();
+    if !prop.as_map().is_some_and(|m| same_keys(m, &want)) {
+        return Err(format!("a proposal holds exactly {}, and a change may add removes", PROPOSAL_FIELDS.join(", ")));
+    }
+    if removes && (prop.get("baseline").and_then(Value::as_str) == Some("none")
+                   || !prop.get("removes").is_some_and(|r| matches!(r, Value::List(l) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some())))) {
+        return Err("removes lists one or more identities, and only a change against a baseline removes".into());
     }
     if !prop.get("closure").and_then(Value::as_map).is_some_and(|m| same_keys(m, &CLOSURE_FIELDS)) {
         return Err(format!("a closure holds exactly {}", CLOSURE_FIELDS.join(", ")));
@@ -610,7 +617,8 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
     // A proposal that amends the baseline changes the package. Construction judges the whole
     // resulting package again, under the policy it now holds, and refuses the proposal when any
     // artifact no longer holds.
-    let amends = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).filter(|i| closure.contains(i)).count();
+    let removed: Vec<String> = prop.get("removes").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from).collect();
+    let amends = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).filter(|i| closure.contains(i)).count() + removed.len();
     if against && refused == 0 && amends > 0 {
         let broken = composition_holds(profile, &index);
         println!("\nthe whole package, judged again after {amends} amendment(s)");
@@ -643,7 +651,13 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         proposal: show(prop.get("proposal")),
         baseline: show(prop.get("baseline")),
         proposed_by: show(prop.get("proposed_by")),
-        systems: if against { systems_held(candidate_files, blocks, closure) } else { Vec::new() },
+        systems: if against {
+            let mut s = systems_held(candidate_files, blocks, closure);
+            s.extend(removed.iter().filter_map(|r| r.split_once("::").map(|(ns, _)| ns.to_string())));
+            s.sort();
+            s.dedup();
+            s
+        } else { Vec::new() },
     };
     (0, Some(admitted))
 }
@@ -714,12 +728,24 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     if !policy_files.is_empty() {
         return refuse(det, "a proposal against a baseline lists no policy: the baseline's admitted policy is the closure".into());
     }
-    let (claimed, base) = match crate::seal::load(&snap) {
+    let (claimed, mut base) = match crate::seal::load(&snap) {
         Ok(x) => x,
         Err(why) => return refuse(det, format!("baseline {baseline}: {why}")),
     };
     if claimed != profile {
         return refuse(det, format!("the proposal claims {profile}, and its baseline claims {claimed}"));
+    }
+    // a removal names an artifact of the baseline outside the platform, and no candidate keeps it
+    let proposed: HashSet<&str> = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).collect();
+    for r in prop.get("removes").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+        if !base.contains(r) {
+            return refuse(det, format!("the proposal removes {r}, which baseline {baseline} does not hold"));
+        }
+        if r.starts_with("platform::") || proposed.contains(r) {
+            return refuse(det, format!("the proposal removes {r}, which a change may not remove: a platform artifact, or one it also proposes"));
+        }
+        base.remove(r);
+        println!("removes {r}");
     }
     let Some(mut anchors) = anchors_in(profile, &base) else {
         return refuse(det, format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
