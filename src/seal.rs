@@ -305,7 +305,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
         Some(bound) => *bound != id,
         None => false,
     };
-    let heads = one_head(a, out, &id)?;
+    one_head(a, out, &id)?;
     index.insert(name.clone(), id.clone());
     if !replace && target.exists() {
         names::write_index(out, &index)?;
@@ -313,7 +313,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
             signature::sign(&target, k)?;
         }
         accept(&target)?;
-        return heads(&id);
+        return Ok(id);
     }
     let tmp = out.join(format!(".{id}.partial"));
     let io = |e: std::io::Error| e.to_string();
@@ -371,7 +371,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     if let Some(k) = &key {
         signature::sign(&target, k)?;
     }
-    heads(&id)
+    Ok(id)
 }
 
 /// Seal a genesis in three steps, one part at a time: its policy, then its behavior on that, then its
@@ -407,30 +407,32 @@ pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result
 }
 
 /// Each system has one head (RP7). A snapshot that already holds a system's artifacts has at most
-/// one successor in that system's chain, which the store keeps in `successors/<baseline>/<system>`.
-/// Refuse a second, different successor before sealing anything: it would fork the chain. Sealing
-/// the same successor again changes nothing. A first seal on another system's snapshot, such as a
-/// domain's policy on the genesis, starts a chain and records nothing. Give the function that
-/// records the successors once the snapshot is sealed.
-fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<impl Fn(&str) -> Result<String, String>, String> {
-    let mut records = Vec::new();
-    for system in &a.systems {
-        let at = out.join("successors").join(&a.baseline).join(system);
-        match std::fs::read_to_string(&at) {
-            Ok(held) if held.trim() != id => {
-                return Err(format!("a second head: snapshot {} already leads to {} in the chain of {system}, and each system has one head (RP7)", a.baseline, held.trim()));
-            }
-            Ok(_) => {}
-            Err(_) => records.push(at),
+/// one successor in that system's chain. Refuse a second, different successor before sealing
+/// anything: it would fork the chain. Sealing the same successor again changes nothing. A first
+/// seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain. The
+/// store keeps no record of successors: each root names its baseline and the systems it sealed, and
+/// the names index lists every root.
+fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<(), String> {
+    if a.systems.is_empty() {
+        return Ok(());
+    }
+    for (name, other) in names::read_index(out)? {
+        if other == id {
+            continue;
+        }
+        let Ok(bytes) = names::folder(&name).and_then(|f| std::fs::read(out.join(f).join("root.json")).map_err(|e| e.to_string())) else {
+            continue;
+        };
+        let root = pgc_ri2_snapshot_format::from_canonical(&bytes).map_err(|r| format!("{name}: {}", r.0))?;
+        if root.at(&["provenance", "baseline"]).and_then(Value::as_str) != Some(a.baseline.as_str()) {
+            continue;
+        }
+        let sealed: Vec<String> = root.at(&["provenance", "seals"]).map(|v| v.strs().into_iter().filter_map(|s| s.split_once('.').map(|(m, _)| m.to_string())).collect()).unwrap_or_default();
+        if let Some(system) = a.systems.iter().find(|s| sealed.contains(s)) {
+            return Err(format!("a second head: snapshot {} already leads to {other} ({name}) in the chain of {system}, and each system has one head (RP7)", a.baseline));
         }
     }
-    Ok(move |id: &str| {
-        for at in &records {
-            std::fs::create_dir_all(at.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(at, id).map_err(|e| e.to_string())?;
-        }
-        Ok(id.to_string())
-    })
+    Ok(())
 }
 
 /// Check a sealed snapshot (SN-8): checks 1 to 5 of SPECIFICATION.md §4 come from the format

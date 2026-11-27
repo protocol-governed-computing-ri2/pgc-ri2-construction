@@ -66,11 +66,12 @@ derived projection becomes a leaf too. The root describes the snapshot, and the 
 bytes is the snapshot's identity. Sealing the same proposal twice gives the same identity.
 
 **Each system has one head (RP7).** A change that builds on a snapshot already holding its system's
-artifacts becomes that snapshot's successor in the system's chain. The store keeps the successor in
-`successors/<baseline>/<system>`. Construction refuses a second, different successor before it
+artifacts becomes that snapshot's successor in the system's chain. Construction finds the successor among the
+roots the store's names index lists, each of which names its baseline and the systems it sealed,
+so the store keeps no record of its own. Construction refuses a second, different successor before it
 seals anything, because it would fork the chain. Sealing the same successor again changes nothing.
-A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain
-and records nothing.
+A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a
+chain.
 
 **Construction tokenizes the snapshot as it seals it.** The `addresses` projection gives every name
 an integer address. The `execution_plan` projection holds everything the runtime needs, in those
