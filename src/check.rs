@@ -13,7 +13,7 @@ use crate::record::Determination;
 use crate::value::{repr, repr_str, show, Map, Value};
 use crate::yaml;
 
-const PROPOSAL_FIELDS: [&str; 5] = ["proposal", "baseline", "proposed_by", "closure", "candidates"];
+const PROPOSAL_FIELDS: [&str; 6] = ["proposal", "name", "baseline", "proposed_by", "closure", "candidates"];
 const CLOSURE_FIELDS: [&str; 2] = ["claimed_profile", "policy"];
 const ENTRY_FIELDS: [&str; 3] = ["identity", "file", "sha256"];
 const POLICY_LANES: [&str; 2] = ["platform_policy", "domain_policy"];
@@ -61,6 +61,9 @@ pub fn read_proposal(path: &Path) -> Result<Value, String> {
                    || !prop.get("removes").is_some_and(|r| matches!(r, Value::List(l) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some())))) {
         return Err("removes lists one or more identities, and only a change against a baseline removes".into());
     }
+    // The proposal names the release it builds, and each seal adds its part to that name (D42).
+    let name = prop.get("name").and_then(Value::as_str).ok_or("a proposal names its release in name")?;
+    pgc_ri2_snapshot_format::names::parse_release(name).map_err(|e| format!("name: {e}"))?;
     if !prop.get("closure").and_then(Value::as_map).is_some_and(|m| same_keys(m, &CLOSURE_FIELDS)) {
         return Err(format!("a closure holds exactly {}", CLOSURE_FIELDS.join(", ")));
     }
@@ -653,7 +656,9 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         profile: profile.to_string(),
         vocabulary: anchors.vocabulary.clone(),
         proposal: show(prop.get("proposal")),
+        name: show(prop.get("name")),
         baseline: show(prop.get("baseline")),
+        baseline_name: "none".to_string(),
         proposed_by: show(prop.get("proposed_by")),
         // Each artifact this proposal changes, by identity and kind: every candidate, every removal,
         // and at genesis the closure too. Sealing names the parts they belong to (D41).
@@ -739,7 +744,10 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let Some(dir) = snapshots else {
         return refuse(det, format!("the proposal names baseline {baseline}; give --snapshots <dir> so construction can read it"));
     };
-    let snap = dir.join(baseline);
+    let snap = match pgc_ri2_snapshot_format::names::locate(dir, baseline) {
+        Ok(s) => s,
+        Err(why) => return refuse(det, format!("baseline {baseline}: {why}")),
+    };
     if let Err(why) = crate::seal::accept(&snap) {
         return refuse(det, format!("baseline {baseline}: {why}"));
     }
@@ -776,7 +784,9 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     println!("closure (the baseline that judges the proposal)");
     println!("  {} artifacts in force, from snapshot {baseline}", base.len());
     let by_cond = rows_by_condition(&base);
-    judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det)
+    let baseline_name = pgc_ri2_snapshot_format::names::placed(&snap).map(|p| p.1).unwrap_or_default();
+    let (code, admitted) = judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det);
+    (code, admitted.map(|a| crate::seal::Admitted { baseline_name, ..a }))
 }
 
 /// The closure a record names: each policy artifact in force, with its authority, and the

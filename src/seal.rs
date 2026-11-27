@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, listed, part_digest, signature, Map, Value, FORMAT, PARTS};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, listed, names, part_digest, signature, Map, Value, FORMAT, PARTS};
 
 use crate::fields::Index;
 
@@ -34,7 +34,11 @@ pub struct Admitted {
     pub profile: String,
     pub vocabulary: String,
     pub proposal: String,
+    /// The release the proposal builds, such as `address_book.0@local_unsigned.0` (D42).
+    pub name: String,
     pub baseline: String,
+    /// The name of the snapshot `baseline` identifies, or `none`.
+    pub baseline_name: String,
     pub proposed_by: String,
     /// Each namespace the proposal changes that its baseline already holds. The baseline belongs to
     /// that system's chain, so the new snapshot becomes its one successor there (RP7).
@@ -247,10 +251,12 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
     seals.dedup();
     let root = map(vec![
         ("format", s(FORMAT)),
+        ("name", s(&seal_name(a)?)),
         ("claimed_profile", s(&a.profile)),
         ("provenance", map(vec![
             ("proposal", s(&a.proposal)),
             ("baseline", s(&a.baseline)),
+            ("baseline_name", s(&a.baseline_name)),
             ("proposed_by", s(&a.proposed_by)),
             ("seals", Value::List(seals.iter().map(|(m, at)| s(&format!("{m}.{}", PARTS[*at]))).collect())),
         ])),
@@ -262,8 +268,20 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
     Ok((root_bytes, leaves))
 }
 
-/// Seal into `<out>/<identity>/`. Write everything under a temporary name, then rename it, so a
-/// failure leaves no partial snapshot (GC-6). Return the identity.
+/// A seal's name: its release, then the first part it changes (D42). A domain proposal changes one
+/// part. A removal may reach a later part too, and the seal keeps the name of the first.
+fn seal_name(a: &Admitted) -> Result<String, String> {
+    let place = parts_by_kind(a)?;
+    let first = a.changed.iter().filter_map(|(_, k)| place.get(k)).filter_map(|p| PARTS.iter().position(|x| x == p)).min()
+        .ok_or("the proposal changes nothing, so its seal has no part to be named by")?;
+    Ok(format!("{}:{}", a.name, PARTS[first]))
+}
+
+/// Seal into the folder the seal's name gives, under `<out>`, and bind the name to the identity in
+/// the store's names index (D42). Write everything under a temporary name, then rename it, so a
+/// failure leaves no partial snapshot (GC-6). A development name, one with a release number 0,
+/// takes the new identity and replaces the old folder. Any other name binds one identity forever.
+/// Return the identity.
 pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
     // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
     // (A-7, A-15). Refuse before sealing anything when no key is given.
@@ -275,9 +293,22 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     };
     let (root, leaves) = build(a, modules)?;
     let id = digest(&root);
+    let name = seal_name(a)?;
+    let mut index = names::read_index(out)?;
+    let target = out.join(names::folder(&name)?);
+    // A development name takes the new identity, and its old folder goes only once nothing can
+    // refuse the seal any more, just before the new folder takes its place.
+    let replace = match index.get(&name) {
+        Some(bound) if *bound != id && !names::development(&name)? => {
+            return Err(format!("{name} is bound to {bound}, and a released name binds one identity forever (D42)"));
+        }
+        Some(bound) => *bound != id,
+        None => false,
+    };
     let heads = one_head(a, out, &id)?;
-    let target = out.join(&id);
-    if target.exists() {
+    index.insert(name.clone(), id.clone());
+    if !replace && target.exists() {
+        names::write_index(out, &index)?;
         if let Some(k) = &key {
             signature::sign(&target, k)?;
         }
@@ -295,7 +326,12 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
         std::fs::write(path, &l.bytes).map_err(io)?;
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
+    if replace && target.exists() {
+        std::fs::remove_dir_all(&target).map_err(io)?;
+    }
+    std::fs::create_dir_all(target.parent().unwrap()).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
+    names::write_index(out, &index)?;
     if let Some(k) = &key {
         signature::sign(&target, k)?;
     }
@@ -308,6 +344,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
 pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
     let place = parts_by_kind(a)?;
     let mut baseline = a.baseline.clone();
+    let mut baseline_name = a.baseline_name.clone();
     for (at, part) in PARTS.iter().enumerate() {
         let changed: Vec<(String, String)> = a.changed.iter().filter(|(_, k)| place.get(k) == Some(part)).cloned().collect();
         if changed.is_empty() {
@@ -323,11 +360,12 @@ pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result
         let mut systems: Vec<String> = if baseline == "none" { Vec::new() } else { changed.iter().filter_map(|(i, _)| i.split_once("::").map(|(ns, _)| ns.to_string())).collect() };
         systems.sort();
         systems.dedup();
-        let step = Admitted { all, profile: a.profile.clone(), vocabulary: a.vocabulary.clone(), proposal: a.proposal.clone(), baseline: baseline.clone(),
-                              proposed_by: a.proposed_by.clone(), systems, changed };
+        let step = Admitted { all, profile: a.profile.clone(), vocabulary: a.vocabulary.clone(), proposal: a.proposal.clone(), name: a.name.clone(),
+                              baseline: baseline.clone(), baseline_name: baseline_name.clone(), proposed_by: a.proposed_by.clone(), systems, changed };
         let id = seal(&step, out, modules)?;
-        println!("sealed the {part} part: snapshot {id}");
+        println!("sealed the {part} part: snapshot {id} as {}:{part}", a.name);
         baseline = id;
+        baseline_name = format!("{}:{part}", a.name);
     }
     Ok(baseline)
 }
@@ -377,7 +415,7 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
     let (_, all) = load(dir)?;
     let vocabulary = all.get(claimed).and_then(|p| p.at(&["declaration", "refers_to", "kind_vocabulary"])).and_then(Value::as_str)
         .ok_or_else(|| format!("projections: {claimed} names no kind vocabulary"))?.to_string();
-    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new(), changed: Vec::new() };
+    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), name: String::new(), baseline: String::new(), baseline_name: String::new(), proposed_by: String::new(), systems: Vec::new(), changed: Vec::new() };
     let (derived, _) = projection_leaves(&a)?;
     for l in derived {
         let held = accept::leaf(dir, &l.name).map_err(|e| format!("projections: {e}"))?;

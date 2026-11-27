@@ -142,6 +142,9 @@ fn judge_and_seal(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Pa
         Some(admitted) if code == 0 => match if admitted.baseline == "none" { seal::seal_in_parts(&admitted, out, modules) } else { seal::seal(&admitted, out, modules) } {
             Ok(id) => {
                 println!("\nsealed snapshot {id}");
+                if let Ok((_, name, _)) = pgc_ri2_snapshot_format::names::placed(&locate(out, &id)) {
+                    println!("named {name}");
+                }
                 (0, format!("sealed:{id}"))
             }
             Err(why) => {
@@ -154,4 +157,9 @@ fn judge_and_seal(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Pa
             (code, "nothing_proceeded".to_string())
         }
     }
+}
+
+/// The folder of a sealed snapshot in a store, by its identity.
+fn locate(store: &Path, id: &str) -> std::path::PathBuf {
+    pgc_ri2_snapshot_format::names::locate(store, id).unwrap_or_else(|_| store.join(id))
 }
