@@ -103,7 +103,7 @@ digests all agree still fails when an artifact breaks a rule.
 - **holds a rule in code.** Code implements only construction's own steps and the field language.
 - **reads a file the proposal does not list**, or a file whose digest differs from the listed one.
 - **seals part of a proposal.** It admits a proposal whole, or writes no snapshot.
-- **runs a component or reads a record.** A runtime binding names a module by digest. Construction
+- **runs a component or reads a record.** An execution runtime binding names a module by digest. Construction
   admits the binding on its declaration alone.
 - **accepts a policy artifact in a change.** Policy change after genesis needs its own gate.
 

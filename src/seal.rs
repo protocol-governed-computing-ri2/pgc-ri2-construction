@@ -57,22 +57,25 @@ struct Leaf {
     bytes: Vec<u8>,
 }
 
+/// The kinds that bind a capability to the module that realizes it (D41).
+pub const BINDING_KINDS: [&str; 2] = ["platform_execution_runtime_binding", "domain_execution_runtime_binding"];
+
 fn kind_of(b: &Value) -> String {
     b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// The components the package binds in force, each as (leaf name, module digest). A runtime
-/// binding names its capability and the module's digest. A platform side effect names its own
-/// module in `binding.component`.
+/// The components the package binds in force, each as (leaf name, module digest). Each execution
+/// runtime binding, of the platform or of a domain, names its capability and the module's digest
+/// (D41).
 pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String> {
     let superseded: std::collections::BTreeSet<&str> = all.iter()
         .filter_map(|(_, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str)).collect();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    for (id, b) in all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
-        let named = if kind_of(b) == "runtime_binding" {
+    for (_, b) in all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
+        let named = if BINDING_KINDS.contains(&kind_of(b).as_str()) {
             b.at(&["declaration", "capability"]).and_then(Value::as_str).zip(b.at(&["declaration", "component", "digest"]).and_then(Value::as_str))
         } else {
-            b.at(&["declaration", "binding", "component"]).and_then(Value::as_str).map(|d| (id.as_str(), d))
+            None
         };
         if let Some((name, d)) = named {
             if let Some(other) = out.insert(name.to_string(), d.to_string()) {
@@ -124,6 +127,7 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
                         ("kind", s(&kind)),
                         ("code", e.get("code").cloned().unwrap_or(s(""))),
                         ("lane", e.get("lane").cloned().unwrap_or(s(""))),
+                        ("part", e.get("part").cloned().unwrap_or(s(""))),
                         ("contract", contract_of.get(&kind).cloned().unwrap_or(s("pending"))),
                         ("identities", Value::List(ids)),
                     ])));

@@ -193,9 +193,10 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
     let entries = vocab.get("vocabulary").map(Value::list).unwrap_or(&[]);
     let field = |e: &Value, k: &str| show(e.get(k));
     let kinds: HashSet<String> = entries.iter().map(|e| field(e, "kind")).collect();
-    let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, "lane"))).collect();
+    // A binding kind names its part instead of a lane (D41), and the map keeps either.
+    let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, if e.get("lane").is_some() { "lane" } else { "part" }))).collect();
     let registry: HashMap<String, String> = vocab.get("registry").map(Value::list).unwrap_or(&[]).iter().map(|e| (field(e, "kind"), field(e, "contract"))).collect();
-    let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior"));
+    let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior" || l == "domain_binding"));
     let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()) };
     let mut refusals = Findings::new();
     let block_rules = conditions::conditions_in(admitted, "block").unwrap_or_else(|e| fault(e));
@@ -208,7 +209,7 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
         let kind = show(kind_v);
         // A proposal never carries the policy that judges it (NP-7, SN-7). Platform policy judges
         // every lane, so a change never carries it. Domain policy judges domain behavior, so a change
-        // may carry it only when it carries no domain behavior: a domain arrives policy first.
+        // may carry it only when it carries no domain behavior or binding: a domain arrives policy first.
         let lane = lane_of.get(&kind).map(String::as_str);
         if !policy_allowed && lane == Some("platform_policy") {
             rs.push(f3("proposal_carries_policy_artifact", "block.envelope.kind", format!("{kind} belongs to the platform_policy lane, which judges the proposal")));
