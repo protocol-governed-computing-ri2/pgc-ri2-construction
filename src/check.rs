@@ -162,6 +162,9 @@ pub struct Anchors {
     /// The claimed profile, and every candidate block the proposal lists, for conditions.
     pub profile: String,
     pub proposed: Vec<Value>,
+    /// Each artifact the proposal removes, with the kind its baseline gave it, so sealing can name the
+    /// part a removal changes (D41).
+    pub removed: Vec<(String, String)>,
 }
 
 /// A condition that cannot be evaluated stops construction: an error never passes a rule.
@@ -435,7 +438,7 @@ fn find_anchors(profile: &str, policy_files: &[PathBuf], blocks: &HashMap<PathBu
             early.entry(f.clone()).or_default().push(f3("vocabulary_not_named_by_profile", "block.envelope.identity", format!("the profile names {vocabulary}, not {}", show(b.at(&["envelope", "identity"])))));
         }
     }
-    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new() })
+    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), removed: Vec::new() })
 }
 
 fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, blocks: &HashMap<PathBuf, Value>, det: &mut Determination) -> usize {
@@ -652,6 +655,20 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
         proposal: show(prop.get("proposal")),
         baseline: show(prop.get("baseline")),
         proposed_by: show(prop.get("proposed_by")),
+        // Each artifact this proposal changes, by identity and kind: every candidate, every removal,
+        // and at genesis the closure too. Sealing names the parts they belong to (D41).
+        changed: {
+            let mut c: Vec<(String, String)> = candidate_files.iter().filter_map(|f| blocks.get(f))
+                .filter_map(|b| Some((ident(Some(b))?.to_string(), show(b.at(&["envelope", "kind"])))))
+                .chain(anchors.removed.iter().cloned())
+                .collect();
+            if !against {
+                c.extend(closure.iter().map(|(i, b)| (i.clone(), show(b.at(&["envelope", "kind"])))));
+            }
+            c.sort();
+            c.dedup();
+            c
+        },
         systems: if against {
             let mut s = systems_held(candidate_files, blocks, closure);
             s.extend(removed.iter().filter_map(|r| r.split_once("::").map(|(ns, _)| ns.to_string())));
@@ -738,6 +755,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     }
     // a removal names an artifact of the baseline outside the platform, and no candidate keeps it
     let proposed: HashSet<&str> = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).collect();
+    let mut removed_kinds: Vec<(String, String)> = Vec::new();
     for r in prop.get("removes").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
         if !base.contains(r) {
             return refuse(det, format!("the proposal removes {r}, which baseline {baseline} does not hold"));
@@ -745,6 +763,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
         if r.starts_with("platform::") || proposed.contains(r) {
             return refuse(det, format!("the proposal removes {r}, which a change may not remove: a platform artifact, or one it also proposes"));
         }
+        removed_kinds.push((r.to_string(), show(base.get(r).and_then(|b| b.at(&["envelope", "kind"])))));
         base.remove(r);
         println!("removes {r}");
     }
@@ -752,6 +771,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
         return refuse(det, format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
     };
     anchors.proposed = candidate_files.iter().filter_map(|f| blocks.get(f).cloned()).collect();
+    anchors.removed = removed_kinds;
     (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
     println!("  {} artifacts in force, from snapshot {baseline}", base.len());
@@ -782,7 +802,7 @@ fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
     let definers: Vec<&String> = index.iter()
         .filter(|(_, b)| b.at(&["declaration", "defines"]).and_then(Value::as_map).is_some_and(|m| m.contains("machine_block")))
         .map(|(i, _)| i).collect();
-    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new() })
+    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), removed: Vec::new() })
 }
 
 /// The checks only a baseline makes possible: nothing names a superseded artifact (SU-5, SU-6).

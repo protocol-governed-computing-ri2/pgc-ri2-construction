@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, signature, Map, Value, FORMAT};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, listed, part_digest, signature, Map, Value, FORMAT, PARTS};
 
 use crate::fields::Index;
 
@@ -39,6 +39,9 @@ pub struct Admitted {
     /// Each namespace the proposal changes that its baseline already holds. The baseline belongs to
     /// that system's chain, so the new snapshot becomes its one successor there (RP7).
     pub systems: Vec<String>,
+    /// Each artifact the proposal changes or removes, as (identity, kind). Its parts are the parts
+    /// this seal changes (D41).
+    pub changed: Vec<(String, String)>,
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -55,6 +58,21 @@ struct Leaf {
     /// The artifact's kind, for an artifact leaf.
     artifact_kind: Option<String>,
     bytes: Vec<u8>,
+}
+
+/// The part each kind belongs to, read from the kind vocabulary: its lane's part, or its binding
+/// part (D41).
+fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String> {
+    let vocab = a.all.get(&a.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).ok_or("the vocabulary is not admitted")?;
+    let mut out = BTreeMap::new();
+    for e in vocab.list() {
+        let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+        let group = e.get("lane").or_else(|| e.get("part")).and_then(Value::as_str).unwrap_or("");
+        let part = PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied()
+            .ok_or_else(|| format!("kind {kind} names neither a lane nor a binding part"))?;
+        out.insert(kind, part);
+    }
+    Ok(out)
 }
 
 /// The kinds that bind a capability to the module that realizes it (D41).
@@ -179,23 +197,66 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
         let bytes = canonical(&Value::List(entries.into_values().collect())).map_err(|r| r.0)?;
         leaves.push(Leaf { name: "store_index".into(), kind: "projection", artifact_kind: None, bytes });
     }
-    let mut listed: Vec<(String, String, String, Option<String>)> = leaves.iter().map(|l| (l.kind.to_string(), l.name.clone(), digest(&l.bytes), l.artifact_kind.clone())).collect();
-    listed.sort();
+    // Each artifact and component leaf sits in one part of one member: the member is the namespace
+    // of its name, and the part is its kind's, or `binding` for a component. Projections cover the
+    // whole snapshot, so the root lists them on their own (D41).
+    let place = parts_by_kind(a)?;
+    let entry = |l: &Leaf| -> Value {
+        let mut e = vec![("type", s(l.kind)), ("name", s(&l.name)), ("digest", s(&digest(&l.bytes)))];
+        if let Some(k) = &l.artifact_kind {
+            e.push(("kind", s(k)));
+        }
+        if let Some(by) = superseded_by.get(&l.name) {
+            e.push(("superseded_by", s(by)));
+        }
+        map(e)
+    };
+    let mut tree: BTreeMap<String, BTreeMap<usize, Vec<(String, String, Value)>>> = BTreeMap::new();
+    let mut projections: Vec<(String, Value)> = Vec::new();
+    for l in &leaves {
+        if l.kind == "projection" {
+            projections.push((l.name.clone(), entry(l)));
+            continue;
+        }
+        let member = l.name.split_once("::").map(|(ns, _)| ns.to_string()).ok_or_else(|| format!("leaf {} names no namespace", l.name))?;
+        let part = match &l.artifact_kind {
+            Some(k) => *place.get(k).ok_or_else(|| format!("{} is of kind {k}, which the vocabulary does not place", l.name))?,
+            None => "binding",
+        };
+        let at = PARTS.iter().position(|p| *p == part).unwrap();
+        tree.entry(member).or_default().entry(at).or_default().push((l.kind.to_string(), l.name.clone(), entry(l)));
+    }
+    projections.sort_by(|x, y| x.0.cmp(&y.0));
+    let mut members = Vec::new();
+    for (member, parts) in tree {
+        let mut ps = Vec::new();
+        for (at, mut held) in parts {
+            held.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+            let leaves: Vec<Value> = held.into_iter().map(|h| h.2).collect();
+            ps.push(map(vec![("part", s(PARTS[at])), ("digest", s(&part_digest(&leaves)?)), ("leaves", Value::List(leaves))]));
+        }
+        members.push(map(vec![("member", s(&member)), ("parts", Value::List(ps))]));
+    }
+    let mut seals: Vec<(String, usize)> = Vec::new();
+    for (id, kind) in &a.changed {
+        let member = id.split_once("::").map(|(ns, _)| ns.to_string()).unwrap_or_default();
+        let part = place.get(kind).ok_or_else(|| format!("{id} is of kind {kind}, which the vocabulary does not place"))?;
+        seals.push((member, PARTS.iter().position(|p| p == part).unwrap()));
+    }
+    seals.sort();
+    seals.dedup();
     let root = map(vec![
         ("format", s(FORMAT)),
         ("claimed_profile", s(&a.profile)),
-        ("provenance", map(vec![("proposal", s(&a.proposal)), ("baseline", s(&a.baseline)), ("proposed_by", s(&a.proposed_by))])),
-        ("leaves", Value::List(listed.into_iter().map(|(t, n, d, k)| {
-            let mut entry = vec![("type", s(&t)), ("name", s(&n)), ("digest", s(&d))];
-            if let Some(k) = k {
-                entry.push(("kind", s(&k)));
-            }
-            if let Some(by) = superseded_by.get(&n) {
-                entry.push(("superseded_by", s(by)));
-            }
-            map(entry)
-        }).collect())),
-        ("integrity", map(vec![("value", s("sha256_of_these_root_bytes")), ("covers", Value::List(vec![s("this_root"), s("every_leaf_this_root_lists")]))])),
+        ("provenance", map(vec![
+            ("proposal", s(&a.proposal)),
+            ("baseline", s(&a.baseline)),
+            ("proposed_by", s(&a.proposed_by)),
+            ("seals", Value::List(seals.iter().map(|(m, at)| s(&format!("{m}.{}", PARTS[*at]))).collect())),
+        ])),
+        ("members", Value::List(members)),
+        ("projections", Value::List(projections.into_iter().map(|p| p.1).collect())),
+        ("integrity", map(vec![("value", s("sha256_of_these_root_bytes")), ("covers", Value::List(vec![s("this_root"), s("every_part_this_root_lists"), s("every_leaf_this_root_lists")]))])),
     ]);
     let root_bytes = canonical(&root).map_err(|r| format!("the root has no canonical form: {}", r.0))?;
     Ok((root_bytes, leaves))
@@ -239,6 +300,36 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
         signature::sign(&target, k)?;
     }
     heads(&id)
+}
+
+/// Seal a genesis in three steps, one part at a time: its policy, then its behavior on that, then its
+/// binding (D41). Each step seals a snapshot that holds the parts sealed so far, and names the step
+/// before it as its baseline. A part with nothing to seal seals nothing. Return the last identity.
+pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+    let place = parts_by_kind(a)?;
+    let mut baseline = a.baseline.clone();
+    for (at, part) in PARTS.iter().enumerate() {
+        let changed: Vec<(String, String)> = a.changed.iter().filter(|(_, k)| place.get(k) == Some(part)).cloned().collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let mut all = Index::default();
+        for (id, b) in a.all.iter() {
+            let p = place.get(&kind_of(b)).ok_or_else(|| format!("{id} is of kind {}, which the vocabulary does not place", kind_of(b)))?;
+            if PARTS.iter().position(|x| x == p).unwrap() <= at {
+                all.insert(id.clone(), b.clone());
+            }
+        }
+        let mut systems: Vec<String> = if baseline == "none" { Vec::new() } else { changed.iter().filter_map(|(i, _)| i.split_once("::").map(|(ns, _)| ns.to_string())).collect() };
+        systems.sort();
+        systems.dedup();
+        let step = Admitted { all, profile: a.profile.clone(), vocabulary: a.vocabulary.clone(), proposal: a.proposal.clone(), baseline: baseline.clone(),
+                              proposed_by: a.proposed_by.clone(), systems, changed };
+        let id = seal(&step, out, modules)?;
+        println!("sealed the {part} part: snapshot {id}");
+        baseline = id;
+    }
+    Ok(baseline)
 }
 
 /// Each system has one head (RP7). A snapshot that already holds a system's artifacts has at most
@@ -286,7 +377,7 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
     let (_, all) = load(dir)?;
     let vocabulary = all.get(claimed).and_then(|p| p.at(&["declaration", "refers_to", "kind_vocabulary"])).and_then(Value::as_str)
         .ok_or_else(|| format!("projections: {claimed} names no kind vocabulary"))?.to_string();
-    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new() };
+    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new(), changed: Vec::new() };
     let (derived, _) = projection_leaves(&a)?;
     for l in derived {
         let held = accept::leaf(dir, &l.name).map_err(|e| format!("projections: {e}"))?;
@@ -304,7 +395,7 @@ fn components_held(dir: &Path) -> Result<(), String> {
     // A platform side effect's component leaf shares its name with its artifact leaf, so the root is
     // read by type and name together.
     let root = pgc_ri2_snapshot_format::from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
-    let held: BTreeMap<String, String> = root.get("leaves").map(Value::list).unwrap_or(&[]).iter()
+    let held: BTreeMap<String, String> = listed(&root)?.iter()
         .filter(|l| l.get("type").and_then(Value::as_str) == Some("component"))
         .map(|l| (l.get("name").and_then(Value::as_str).unwrap_or("").to_string(), l.get("digest").and_then(Value::as_str).unwrap_or("").to_string()))
         .collect();

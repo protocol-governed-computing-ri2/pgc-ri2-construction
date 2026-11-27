@@ -138,7 +138,8 @@ fn judge_and_seal(proposal: &Path, snapshots: Option<&Path>, seal_to: Option<&Pa
         return (code, state.to_string());
     };
     match admitted {
-        Some(admitted) if code == 0 => match seal::seal(&admitted, out, modules) {
+        // A genesis seals its parts one at a time; a change seals one snapshot (D41).
+        Some(admitted) if code == 0 => match if admitted.baseline == "none" { seal::seal_in_parts(&admitted, out, modules) } else { seal::seal(&admitted, out, modules) } {
             Ok(id) => {
                 println!("\nsealed snapshot {id}");
                 (0, format!("sealed:{id}"))
