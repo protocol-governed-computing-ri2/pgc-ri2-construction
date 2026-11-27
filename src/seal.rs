@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, listed, names, part_digest, signature, Map, Value, FORMAT, PARTS};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, listed, names, part_digest, shared, signature, unlisted, Map, Value, FORMAT, PARTS};
 
 use crate::fields::Index;
 
@@ -320,10 +320,42 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
+    // Each artifact and component is stored once (D43): in this release's folder, unless a release
+    // folder down the baseline chain already holds the same bytes, where every later seal reads it.
+    let release = target.parent().ok_or("a seal sits in no release folder")?.to_path_buf();
+    let mut chain = vec![release.clone()];
+    if let Ok(b) = names::locate(out, &a.baseline) {
+        if b.join("root.json").is_file() {
+            for h in holders(&b)? {
+                if !chain.contains(&h) {
+                    chain.push(h);
+                }
+            }
+        }
+    }
+    let development = names::development(&name)?;
+    let mut to_store = Vec::new();
     for l in &leaves {
-        let path = tmp.join(leaf_path(l.kind, &l.name, l.artifact_kind.as_deref()).map_err(|r| r.0)?);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-        std::fs::write(path, &l.bytes).map_err(io)?;
+        let path = leaf_path(l.kind, &l.name, l.artifact_kind.as_deref()).map_err(|r| r.0)?;
+        if !shared(l.kind) {
+            let at = tmp.join(&path);
+            std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
+            std::fs::write(at, &l.bytes).map_err(io)?;
+            continue;
+        }
+        let d = digest(&l.bytes);
+        if chain.iter().any(|h| std::fs::read(h.join(&path)).is_ok_and(|b| digest(&b) == d)) {
+            continue;
+        }
+        if release.join(&path).exists() && !development {
+            return Err(format!("{name}: its release folder holds another {} at {}, and a released name changes no stored leaf (D43)", l.name, path.display()));
+        }
+        to_store.push((path, &l.bytes));
+    }
+    for (path, bytes) in to_store {
+        let at = release.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
+        std::fs::write(at, bytes).map_err(io)?;
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
     if replace && target.exists() {
@@ -332,6 +364,10 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     std::fs::create_dir_all(target.parent().unwrap()).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
     names::write_index(out, &index)?;
+    // A development seal that replaced another leaves behind the leaves only the old seal listed.
+    for stale in unlisted(&release)? {
+        std::fs::remove_file(release.join(stale)).map_err(io)?;
+    }
     if let Some(k) = &key {
         signature::sign(&target, k)?;
     }
