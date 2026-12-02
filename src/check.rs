@@ -165,6 +165,9 @@ pub struct Anchors {
     /// The claimed profile, and every candidate block the proposal lists, for conditions.
     pub profile: String,
     pub proposed: Vec<Value>,
+    /// The proposal's `proposed_by`, its principal (SM-13). None when construction judges a whole
+    /// package again, where no single proposal is in front of it.
+    pub proposer: Option<String>,
     /// Each artifact the proposal removes, with the kind its baseline gave it, so sealing can name the
     /// part a removal changes (D41).
     pub removed: Vec<(String, String)>,
@@ -180,7 +183,7 @@ fn fault(e: String) -> ! {
 /// file whose block carries the blamed identity.
 fn apply_conditions(over: &str, admitted: &Index, files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, a: &Anchors, result: &mut Findings) {
     let rules = conditions::conditions_in(admitted, over).unwrap_or_else(|e| fault(e));
-    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed);
+    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref());
     let subjects: Vec<&Value> = admitted.iter().map(|(_, b)| b).collect();
     for (who, (c, p, d)) in conditions::apply(&rules, &subjects, &ctx).unwrap_or_else(|e| fault(e)) {
         for f in files {
@@ -206,7 +209,7 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
     let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()) };
     let mut refusals = Findings::new();
     let block_rules = conditions::conditions_in(admitted, "block").unwrap_or_else(|e| fault(e));
-    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed);
+    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref());
     for (f, b) in group {
         let mut rs: Vec<Finding> = Vec::new();
         let mut found: Vec<Finding> = Vec::new();
@@ -441,7 +444,7 @@ fn find_anchors(profile: &str, policy_files: &[PathBuf], blocks: &HashMap<PathBu
             early.entry(f.clone()).or_default().push(f3("vocabulary_not_named_by_profile", "block.envelope.identity", format!("the profile names {vocabulary}, not {}", show(b.at(&["envelope", "identity"])))));
         }
     }
-    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), removed: Vec::new() })
+    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new() })
 }
 
 fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, blocks: &HashMap<PathBuf, Value>, det: &mut Determination) -> usize {
@@ -564,6 +567,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
         return (1, None);
     };
     anchors.proposed = candidate_files.iter().filter_map(|f| blocks.get(f).cloned()).collect();
+    anchors.proposer = Some(show(prop.get("proposed_by")));
 
     // The closure judges the proposal, so construction establishes it first (SM-4). If any part of
     // the closure is refused, construction refuses the whole proposal and judges no candidate.
@@ -779,6 +783,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
         return refuse(det, format!("baseline {baseline} names no kind vocabulary or holds no single machine-block definition"));
     };
     anchors.proposed = candidate_files.iter().filter_map(|f| blocks.get(f).cloned()).collect();
+    anchors.proposer = Some(show(prop.get("proposed_by")));
     anchors.removed = removed_kinds;
     (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
@@ -812,7 +817,7 @@ fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
     let definers: Vec<&String> = index.iter()
         .filter(|(_, b)| b.at(&["declaration", "defines"]).and_then(Value::as_map).is_some_and(|m| m.contains("machine_block")))
         .map(|(i, _)| i).collect();
-    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), removed: Vec::new() })
+    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new() })
 }
 
 /// The checks only a baseline makes possible: nothing names a superseded artifact (SU-5, SU-6).
