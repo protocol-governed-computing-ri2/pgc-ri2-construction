@@ -1,5 +1,5 @@
 //! The YAML subset the lane artifacts use, and nothing more. Anything outside it is refused.
-//! The subset is the one `tools/checker/check_lanes.py` in `pgc-ri2-transformation` reads.
+//! The subset is the one `tools/lanes/check_lanes.py` in `pgc-ri2-transformation` reads.
 
 use crate::value::{Map, Value};
 

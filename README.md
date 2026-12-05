@@ -77,12 +77,12 @@ it out of every projection.
 
 ## Agreement with the reference checker
 
-`tools/checker/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis
+`tools/lanes/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis
 proposals. The two readers must give the same report for every genesis proposal and every planted
 defect. From a platform folder:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
+python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
   registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 

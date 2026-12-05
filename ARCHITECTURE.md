@@ -127,7 +127,7 @@ recorded 3d84f672…
 Now run the planted defects through both readers:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
+python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
   registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
