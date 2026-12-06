@@ -189,7 +189,7 @@ order, and each sealed identity must match the one before.
 
 ## 10. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/DESIGN.md`: the spine, the determination
+- `pgc-ri2-transformation/reference/DESIGN.md`: the spine, the determination
   contract (Part III) and the platform policy lane (Part VI).
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the bytes construction seals and acceptance checks.
-- `pgc-ri2-transformation/doc/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.
+- `pgc-ri2-transformation/reference/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.
