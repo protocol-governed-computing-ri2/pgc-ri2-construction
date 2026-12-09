@@ -51,7 +51,7 @@ only those files, and refuses a file whose bytes differ from its digest.
 
 | Product | Where | Holds |
 |---|---|---|
-| Snapshot | `snapshots/<platform>.<n>/<release>/<part>/` | `root.json` and the projections, including `addresses` and `execution_plan`. The release folder above stores each artifact once under `artifacts/<namespace>/<KIND>/<NAME>.json`, and each component under `components/` (D43) |
+| Snapshot | `snapshots/<platform>.<n>/<system>/releases/<m>/<part>/` | `root.json` and the projections, including `addresses` and `execution_plan`. The system's folder above stores each version of each artifact once under `artifacts/<namespace>/<KIND>/<NAME>/<m>.json`, and each component under `components/<namespace>/<NAME>/<m>.wasm` (D43, D61) |
 | Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE_ATTESTATION_PROVENANCE` defines |
 
 `pgc-ri2-snapshot/SPECIFICATION.md` fixes the snapshot's bytes. Sealing the same proposal twice

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, listed, names, part_digest, shared, signature, unlisted, Map, Value, FORMAT, PARTS};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, Holder, listed, names, part_digest, shared, signature, unlisted, Map, Value, FORMAT, PARTS};
 
 use crate::fields::Index;
 
@@ -320,10 +320,11 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
-    // Each artifact and component is stored once (D43): in this release's folder, unless a release
-    // folder down the baseline chain already holds the same bytes, where every later seal reads it.
-    let release = target.parent().ok_or("a seal sits in no release folder")?.to_path_buf();
-    let mut chain = vec![release.clone()];
+    // Each artifact and component is stored once (D43): in this system's folder under this
+    // release's number, unless a release down the baseline chain already keeps the same bytes,
+    // where every later seal reads it.
+    let own = Holder::of_name(out, &name)?;
+    let mut chain = vec![own.clone()];
     if let Ok(b) = names::locate(out, &a.baseline) {
         if b.join("root.json").is_file() {
             for h in holders(&b)? {
@@ -336,24 +337,28 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     let development = names::development(&name)?;
     let mut to_store = Vec::new();
     for l in &leaves {
-        let path = leaf_path(l.kind, &l.name, l.artifact_kind.as_deref()).map_err(|r| r.0)?;
         if !shared(l.kind) {
-            let at = tmp.join(&path);
+            let at = tmp.join(leaf_path(l.kind, &l.name, l.artifact_kind.as_deref(), own.release).map_err(|r| r.0)?);
             std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
             std::fs::write(at, &l.bytes).map_err(io)?;
             continue;
         }
         let d = digest(&l.bytes);
-        if chain.iter().any(|h| std::fs::read(h.join(&path)).is_ok_and(|b| digest(&b) == d)) {
+        let mut kept = false;
+        for h in &chain {
+            kept |= std::fs::read(h.system.join(h.path(l.kind, &l.name, l.artifact_kind.as_deref())?)).is_ok_and(|b| digest(&b) == d);
+        }
+        if kept {
             continue;
         }
-        if release.join(&path).exists() && !development {
-            return Err(format!("{name}: its release folder holds another {} at {}, and a released name changes no stored leaf (D43)", l.name, path.display()));
+        let path = own.path(l.kind, &l.name, l.artifact_kind.as_deref())?;
+        if own.system.join(&path).exists() && !development {
+            return Err(format!("{name}: {} keeps another {} at {}, and a released name changes no stored leaf (D43)", own.system.display(), l.name, path.display()));
         }
         to_store.push((path, &l.bytes));
     }
     for (path, bytes) in to_store {
-        let at = release.join(path);
+        let at = own.system.join(path);
         std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
         std::fs::write(at, bytes).map_err(io)?;
     }
@@ -365,8 +370,13 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
     std::fs::rename(&tmp, &target).map_err(io)?;
     names::write_index(out, &index)?;
     // A development seal that replaced another leaves behind the leaves only the old seal listed.
-    for stale in unlisted(&release)? {
-        std::fs::remove_file(release.join(stale)).map_err(io)?;
+    for stale in unlisted(&own)? {
+        let at = own.system.join(stale);
+        std::fs::remove_file(&at).map_err(io)?;
+        // an artifact's folder that keeps no version any more goes with its last file
+        if let Some(folder) = at.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
     }
     if let Some(k) = &key {
         signature::sign(&target, k)?;
