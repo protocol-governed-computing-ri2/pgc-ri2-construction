@@ -78,12 +78,12 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let ns = ingress_id.split("::").next().unwrap_or("");
         let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
             .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
-        let egress = one("transport_egress", &["operation_identity"], public)?;
-        let workflow = one("workflow", &["intent"], text(ingress, &["intent"]))?;
+        let workflow = one("workflow", &["ingress"], ingress_id)?;
+        let egress = workflow.map(|(_, w)| text(w, &["egress"])).filter(|e| live.contains_key(&e.to_string()));
         operations.push(map(vec![
             ("operation", n.word(public)),
             ("ingress", n.id(ingress_id)?),
-            ("egress", match egress { Some((e, _)) => n.id(e)?, None => Value::Int(0) }),
+            ("egress", match egress { Some(e) => n.id(e)?, None => Value::Int(0) }),
             ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
             ("authorization", if decl(ingress, &["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
             ("actors", Value::List(actors)),
@@ -91,15 +91,11 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
     }
     let mut workflows = Vec::new();
     for (workflow_id, workflow) in of_kind("workflow") {
-        let intent_id = text(workflow, &["intent"]);
-        let Some(intent) = live.get(&intent_id.to_string()) else {
-            return Err(format!("{workflow_id} serves {intent_id}, which the snapshot does not hold in force"));
-        };
-        let operation = text(intent, &["operation"]).to_string();
+        let operation = text(workflow, &["intent", "operation"]).to_string();
         let ns = workflow_id.split("::").next().unwrap_or("");
         // the intent's inputs in sorted order, as its canonical leaf holds them, so a plan derived
         // again from the leaves at acceptance gives the same bytes (PJ-8)
-        let inputs: Vec<Value> = decl(intent, &["inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default()
+        let inputs: Vec<Value> = decl(workflow, &["intent", "inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default()
             .iter().map(|i| n.word(i)).collect();
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
@@ -169,14 +165,13 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             steps.push(map(vec![("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
         }
         let first = steps_in.first().and_then(|s| s.str_at(&["contract"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
-        let classes: Vec<Value> = match one("transport_egress", &["intent"], intent_id)? {
-            Some((_, e)) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
+        let classes: Vec<Value> = match live.get(&text(workflow, &["egress"]).to_string()) {
+            Some(e) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect(),
             None => Vec::new(),
         };
         workflows.push(map(vec![
             ("workflow", n.id(workflow_id)?),
-            ("intent", n.id(intent_id)?),
             ("inputs", Value::List(inputs)),
             ("first", n.id(first)?),
             ("steps", Value::List(steps)),
