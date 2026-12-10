@@ -26,8 +26,8 @@ cargo test
 
 ```sh
 target/release/construct <proposal.yaml> --evidence ../evidence
-target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --modules ../modules
-target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --modules ../modules
+target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --components ../component_cache
+target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --components ../component_cache
 target/release/construct --accept ../snapshots/<identity>
 ```
 

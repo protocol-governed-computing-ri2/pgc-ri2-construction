@@ -3,7 +3,7 @@
 //!
 //! Each admitted identity that nothing supersedes gets an address from 1, in sorted order. Each word
 //! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its
-//! address, keeps module digests as written, and writes `0` for none. The builder runs twice: once
+//! address, keeps component digests as written, and writes `0` for none. The builder runs twice: once
 //! to collect the words, once to write the plan with their addresses.
 //!
 //! Each operation lists the actors declared in its namespace, for the interaction boundary. A side
@@ -138,11 +138,11 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     None => map(vec![("component", Value::Int(0))]),
                     Some((component_id, component)) => {
                         let binding = one("domain_execution_runtime_binding", &["capability"], component_id)?;
-                        let module = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
+                        let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
                         let mut h = vec![
                             ("component", n.id(component_id)?),
                             ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
-                            ("module", s(&module)),
+                            ("module", s(&digest)),
                         ];
                         if kind(component) == "domain_capability_side_effect" {
                             let imports = decl(component, &["imports"]).map(Value::strs).unwrap_or_default();
@@ -154,7 +154,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                                 return Err(format!("{component_id} imports {import}, and {} platform capabilities serve it; the execution plan needs one", serving.len()));
                             };
                             let platform_binding = one("platform_execution_runtime_binding", &["capability"], pbcs)?
-                                .ok_or_else(|| format!("{pbcs} serves {import}, and no platform execution runtime binding names its module"))?;
+                                .ok_or_else(|| format!("{pbcs} serves {import}, and no platform execution runtime binding names its component"))?;
                             h.push(("effect", map(vec![("capability", n.id(pbcs)?), ("module", s(text(platform_binding.1, &["component", "digest"])))])));
                             h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
                         }

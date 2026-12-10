@@ -79,15 +79,15 @@ fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String>
     Ok(out)
 }
 
-/// The kinds that bind a capability to the module that realizes it (D41).
+/// The kinds that bind a capability to the component that realizes it (D41).
 pub const BINDING_KINDS: [&str; 2] = ["platform_execution_runtime_binding", "domain_execution_runtime_binding"];
 
 fn kind_of(b: &Value) -> String {
     b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// The components the package binds in force, each as (leaf name, module digest). Each execution
-/// runtime binding, of the platform or of a domain, names its capability and the module's digest
+/// The components the package binds in force, each as (leaf name, component digest). Each execution
+/// runtime binding, of the platform or of a domain, names its capability and the component's digest
 /// (D41).
 pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String> {
     let superseded: std::collections::BTreeSet<&str> = all.iter()
@@ -102,7 +102,7 @@ pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String>
         if let Some((name, d)) = named {
             if let Some(other) = out.insert(name.to_string(), d.to_string()) {
                 if other != d {
-                    return Err(format!("{name} is bound to two modules, {other} and {d}"));
+                    return Err(format!("{name} is bound to two components, {other} and {d}"));
                 }
             }
         }
@@ -168,15 +168,15 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
 }
 
 /// Build every leaf and the root. Return the root bytes and the leaves. Each component the package
-/// binds becomes a component leaf, its bytes read from `modules/<digest>.wasm` and checked against
+/// binds becomes a component leaf, its bytes read from `components/<digest>.wasm` and checked against
 /// the digest its binding names (RP1).
-fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), String> {
+fn build(a: &Admitted, components: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), String> {
     let mut leaves = Vec::new();
     for (name, d) in bound_components(&a.all)? {
-        let dir = modules.ok_or_else(|| format!("the package binds {name} to module {d}; give --modules <dir> so the snapshot can hold it"))?;
-        let bytes = std::fs::read(dir.join(format!("{d}.wasm"))).map_err(|_| format!("{name} is bound to module {d}, which {} lacks", dir.display()))?;
+        let dir = components.ok_or_else(|| format!("the package binds {name} to component {d}; give --components <dir> so the snapshot can hold it"))?;
+        let bytes = std::fs::read(dir.join(format!("{d}.wasm"))).map_err(|_| format!("{name} is bound to component {d}, which {} lacks", dir.display()))?;
         if digest(&bytes) != d {
-            return Err(format!("{name} is bound to module {d}, and the bytes under that name have digest {}", digest(&bytes)));
+            return Err(format!("{name} is bound to component {d}, and the bytes under that name have digest {}", digest(&bytes)));
         }
         leaves.push(Leaf { name, kind: "component", artifact_kind: None, bytes });
     }
@@ -282,7 +282,7 @@ fn seal_name(a: &Admitted) -> Result<String, String> {
 /// failure leaves no partial snapshot (GC-6). A development name, one with a release number 0,
 /// takes the new identity and replaces the old folder. Any other name binds one identity forever.
 /// Return the identity.
-pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<String, String> {
     // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
     // (A-7, A-15). Refuse before sealing anything when no key is given.
     let signed = a.all.get(&a.profile).is_some_and(signature::required);
@@ -291,7 +291,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
         (true, Some(k)) => Some(k.clone()),
         (false, _) => None,
     };
-    let (root, leaves) = build(a, modules)?;
+    let (root, leaves) = build(a, components)?;
     let id = digest(&root);
     let name = seal_name(a)?;
     let mut index = names::read_index(out)?;
@@ -387,7 +387,7 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
 /// Seal a genesis in three steps, one part at a time: its policy, then its behavior on that, then its
 /// binding (D41). Each step seals a snapshot that holds the parts sealed so far, and names the step
 /// before it as its baseline. A part with nothing to seal seals nothing. Return the last identity.
-pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+pub fn seal_in_parts(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<String, String> {
     let place = parts_by_kind(a)?;
     let mut baseline = a.baseline.clone();
     let mut baseline_name = a.baseline_name.clone();
@@ -408,7 +408,7 @@ pub fn seal_in_parts(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result
         systems.dedup();
         let step = Admitted { all, profile: a.profile.clone(), vocabulary: a.vocabulary.clone(), proposal: a.proposal.clone(), name: a.name.clone(),
                               baseline: baseline.clone(), baseline_name: baseline_name.clone(), proposed_by: a.proposed_by.clone(), systems, changed };
-        let id = seal(&step, out, modules)?;
+        let id = seal(&step, out, components)?;
         println!("sealed the {part} part: snapshot {id} as {}:{part}", a.name);
         baseline = id;
         baseline_name = format!("{}:{part}", a.name);
@@ -475,7 +475,7 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
 }
 
 /// Every component the snapshot binds in force is a component leaf whose digest is the bound
-/// module's, so the runtime loads modules only from the accepted snapshot (RP1, RP2).
+/// component's, so the runtime loads components only from the accepted snapshot (RP1, RP2).
 fn components_held(dir: &Path) -> Result<(), String> {
     let (_, all) = load(dir)?;
     // A platform side effect's component leaf shares its name with its artifact leaf, so the root is
@@ -487,8 +487,8 @@ fn components_held(dir: &Path) -> Result<(), String> {
         .collect();
     for (name, d) in bound_components(&all)? {
         match held.get(&name) {
-            None => return Err(format!("components: {name} is bound to module {d}, and the snapshot holds no component leaf for it")),
-            Some(h) if *h != d => return Err(format!("components: {name} is bound to module {d}, and its component leaf holds {h}")),
+            None => return Err(format!("components: {name} is bound to component {d}, and the snapshot holds no component leaf for it")),
+            Some(h) if *h != d => return Err(format!("components: {name} is bound to component {d}, and its component leaf holds {h}")),
             _ => {}
         }
     }
