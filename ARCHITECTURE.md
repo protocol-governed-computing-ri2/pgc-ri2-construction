@@ -66,15 +66,16 @@ derived projection becomes a leaf too. The root describes the snapshot, and the 
 bytes is the snapshot's identity. Sealing the same proposal twice gives the same identity.
 
 **Each system has one head (RP7).** A change that builds on a snapshot already holding its system's
-artifacts becomes that snapshot's successor in the system's chain. The store keeps the successor in
-`successors/<baseline>/<system>`. Construction refuses a second, different successor before it
+artifacts becomes that snapshot's successor in the system's chain. Construction finds the successor among the
+roots the store's names index lists, each of which names its baseline and the systems it sealed,
+so the store keeps no record of its own. Construction refuses a second, different successor before it
 seals anything, because it would fork the chain. Sealing the same successor again changes nothing.
-A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain
-and records nothing.
+A first seal on another system's snapshot, such as a domain's policy on the genesis, starts a
+chain.
 
 **Construction tokenizes the snapshot as it seals it.** The `addresses` projection gives every name
 an integer address. The `execution_plan` projection holds everything the runtime needs, in those
-addresses alone: each operation, its workflow, its steps, its rules, its modules and its actors.
+addresses alone: each operation, its workflow, its steps, its rules, its components and its actors.
 Both are leaves, so the identity covers them, and the runtime works nothing out.
 
 **Acceptance trusts no recorded value.** It recomputes every digest from the bytes, checks what the
@@ -103,7 +104,7 @@ digests all agree still fails when an artifact breaks a rule.
 - **holds a rule in code.** Code implements only construction's own steps and the field language.
 - **reads a file the proposal does not list**, or a file whose digest differs from the listed one.
 - **seals part of a proposal.** It admits a proposal whole, or writes no snapshot.
-- **runs a component or reads a record.** A runtime binding names a module by digest. Construction
+- **runs a component or reads a record.** An execution runtime binding names a component by digest. Construction
   admits the binding on its declaration alone.
 - **accepts a policy artifact in a change.** Policy change after genesis needs its own gate.
 
@@ -126,7 +127,7 @@ recorded 3d84f672…
 Now run the planted defects through both readers:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
+python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
   registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
@@ -188,7 +189,7 @@ order, and each sealed identity must match the one before.
 
 ## 10. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/DESIGN.md`: the spine, the determination
+- `pgc-ri2-transformation/reference/DESIGN.md`: the spine, the determination
   contract (Part III) and the platform policy lane (Part VI).
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the bytes construction seals and acceptance checks.
-- `pgc-ri2-transformation/doc/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.
+- `pgc-ri2-transformation/reference/CONDITION_LANGUAGE.md`: the language every cross-artifact rule uses.

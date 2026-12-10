@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pgc_ri2_snapshot_format::{accept, canonical, digest, leaf_path, signature, Map, Value, FORMAT};
+use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, Holder, listed, names, part_digest, shared, signature, unlisted, Map, Value, FORMAT, PARTS};
 
 use crate::fields::Index;
 
@@ -34,11 +34,18 @@ pub struct Admitted {
     pub profile: String,
     pub vocabulary: String,
     pub proposal: String,
+    /// The release the proposal builds, such as `address_book.0@local_unsigned.0` (D42).
+    pub name: String,
     pub baseline: String,
+    /// The name of the snapshot `baseline` identifies, or `none`.
+    pub baseline_name: String,
     pub proposed_by: String,
     /// Each namespace the proposal changes that its baseline already holds. The baseline belongs to
     /// that system's chain, so the new snapshot becomes its one successor there (RP7).
     pub systems: Vec<String>,
+    /// Each artifact the proposal changes or removes, as (identity, kind). Its parts are the parts
+    /// this seal changes (D41).
+    pub changed: Vec<(String, String)>,
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -57,27 +64,45 @@ struct Leaf {
     bytes: Vec<u8>,
 }
 
+/// The part each kind belongs to, read from the kind vocabulary: its lane's part, or its binding
+/// part (D41).
+fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String> {
+    let vocab = a.all.get(&a.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).ok_or("the vocabulary is not admitted")?;
+    let mut out = BTreeMap::new();
+    for e in vocab.list() {
+        let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+        let group = e.get("lane").or_else(|| e.get("part")).and_then(Value::as_str).unwrap_or("");
+        let part = PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied()
+            .ok_or_else(|| format!("kind {kind} names neither a lane nor a binding part"))?;
+        out.insert(kind, part);
+    }
+    Ok(out)
+}
+
+/// The kinds that bind a capability to the component that realizes it (D41).
+pub const BINDING_KINDS: [&str; 2] = ["platform_execution_runtime_binding", "domain_execution_runtime_binding"];
+
 fn kind_of(b: &Value) -> String {
     b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// The components the package binds in force, each as (leaf name, module digest). A runtime
-/// binding names its capability and the module's digest. A platform side effect names its own
-/// module in `binding.component`.
+/// The components the package binds in force, each as (leaf name, component digest). Each execution
+/// runtime binding, of the platform or of a domain, names its capability and the component's digest
+/// (D41).
 pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String> {
     let superseded: std::collections::BTreeSet<&str> = all.iter()
         .filter_map(|(_, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str)).collect();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    for (id, b) in all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
-        let named = if kind_of(b) == "runtime_binding" {
+    for (_, b) in all.iter().filter(|(id, _)| !superseded.contains(id.as_str())) {
+        let named = if BINDING_KINDS.contains(&kind_of(b).as_str()) {
             b.at(&["declaration", "capability"]).and_then(Value::as_str).zip(b.at(&["declaration", "component", "digest"]).and_then(Value::as_str))
         } else {
-            b.at(&["declaration", "binding", "component"]).and_then(Value::as_str).map(|d| (id.as_str(), d))
+            None
         };
         if let Some((name, d)) = named {
             if let Some(other) = out.insert(name.to_string(), d.to_string()) {
                 if other != d {
-                    return Err(format!("{name} is bound to two modules, {other} and {d}"));
+                    return Err(format!("{name} is bound to two components, {other} and {d}"));
                 }
             }
         }
@@ -124,6 +149,7 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
                         ("kind", s(&kind)),
                         ("code", e.get("code").cloned().unwrap_or(s(""))),
                         ("lane", e.get("lane").cloned().unwrap_or(s(""))),
+                        ("part", e.get("part").cloned().unwrap_or(s(""))),
                         ("contract", contract_of.get(&kind).cloned().unwrap_or(s("pending"))),
                         ("identities", Value::List(ids)),
                     ])));
@@ -142,15 +168,15 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
 }
 
 /// Build every leaf and the root. Return the root bytes and the leaves. Each component the package
-/// binds becomes a component leaf, its bytes read from `modules/<digest>.wasm` and checked against
+/// binds becomes a component leaf, its bytes read from `components/<digest>.wasm` and checked against
 /// the digest its binding names (RP1).
-fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), String> {
+fn build(a: &Admitted, components: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), String> {
     let mut leaves = Vec::new();
     for (name, d) in bound_components(&a.all)? {
-        let dir = modules.ok_or_else(|| format!("the package binds {name} to module {d}; give --modules <dir> so the snapshot can hold it"))?;
-        let bytes = std::fs::read(dir.join(format!("{d}.wasm"))).map_err(|_| format!("{name} is bound to module {d}, which {} lacks", dir.display()))?;
+        let dir = components.ok_or_else(|| format!("the package binds {name} to component {d}; give --components <dir> so the snapshot can hold it"))?;
+        let bytes = std::fs::read(dir.join(format!("{d}.wasm"))).map_err(|_| format!("{name} is bound to component {d}, which {} lacks", dir.display()))?;
         if digest(&bytes) != d {
-            return Err(format!("{name} is bound to module {d}, and the bytes under that name have digest {}", digest(&bytes)));
+            return Err(format!("{name} is bound to component {d}, and the bytes under that name have digest {}", digest(&bytes)));
         }
         leaves.push(Leaf { name, kind: "component", artifact_kind: None, bytes });
     }
@@ -175,31 +201,88 @@ fn build(a: &Admitted, modules: Option<&Path>) -> Result<(Vec<u8>, Vec<Leaf>), S
         let bytes = canonical(&Value::List(entries.into_values().collect())).map_err(|r| r.0)?;
         leaves.push(Leaf { name: "store_index".into(), kind: "projection", artifact_kind: None, bytes });
     }
-    let mut listed: Vec<(String, String, String, Option<String>)> = leaves.iter().map(|l| (l.kind.to_string(), l.name.clone(), digest(&l.bytes), l.artifact_kind.clone())).collect();
-    listed.sort();
+    // Each artifact and component leaf sits in one part of one member: the member is the namespace
+    // of its name, and the part is its kind's, or `binding` for a component. Projections cover the
+    // whole snapshot, so the root lists them on their own (D41).
+    let place = parts_by_kind(a)?;
+    let entry = |l: &Leaf| -> Value {
+        let mut e = vec![("type", s(l.kind)), ("name", s(&l.name)), ("digest", s(&digest(&l.bytes)))];
+        if let Some(k) = &l.artifact_kind {
+            e.push(("kind", s(k)));
+        }
+        if let Some(by) = superseded_by.get(&l.name) {
+            e.push(("superseded_by", s(by)));
+        }
+        map(e)
+    };
+    let mut tree: BTreeMap<String, BTreeMap<usize, Vec<(String, String, Value)>>> = BTreeMap::new();
+    let mut projections: Vec<(String, Value)> = Vec::new();
+    for l in &leaves {
+        if l.kind == "projection" {
+            projections.push((l.name.clone(), entry(l)));
+            continue;
+        }
+        let member = l.name.split_once("::").map(|(ns, _)| ns.to_string()).ok_or_else(|| format!("leaf {} names no namespace", l.name))?;
+        let part = match &l.artifact_kind {
+            Some(k) => *place.get(k).ok_or_else(|| format!("{} is of kind {k}, which the vocabulary does not place", l.name))?,
+            None => "binding",
+        };
+        let at = PARTS.iter().position(|p| *p == part).unwrap();
+        tree.entry(member).or_default().entry(at).or_default().push((l.kind.to_string(), l.name.clone(), entry(l)));
+    }
+    projections.sort_by(|x, y| x.0.cmp(&y.0));
+    let mut members = Vec::new();
+    for (member, parts) in tree {
+        let mut ps = Vec::new();
+        for (at, mut held) in parts {
+            held.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+            let leaves: Vec<Value> = held.into_iter().map(|h| h.2).collect();
+            ps.push(map(vec![("part", s(PARTS[at])), ("digest", s(&part_digest(&leaves)?)), ("leaves", Value::List(leaves))]));
+        }
+        members.push(map(vec![("member", s(&member)), ("parts", Value::List(ps))]));
+    }
+    let mut seals: Vec<(String, usize)> = Vec::new();
+    for (id, kind) in &a.changed {
+        let member = id.split_once("::").map(|(ns, _)| ns.to_string()).unwrap_or_default();
+        let part = place.get(kind).ok_or_else(|| format!("{id} is of kind {kind}, which the vocabulary does not place"))?;
+        seals.push((member, PARTS.iter().position(|p| p == part).unwrap()));
+    }
+    seals.sort();
+    seals.dedup();
     let root = map(vec![
         ("format", s(FORMAT)),
+        ("name", s(&seal_name(a)?)),
         ("claimed_profile", s(&a.profile)),
-        ("provenance", map(vec![("proposal", s(&a.proposal)), ("baseline", s(&a.baseline)), ("proposed_by", s(&a.proposed_by))])),
-        ("leaves", Value::List(listed.into_iter().map(|(t, n, d, k)| {
-            let mut entry = vec![("type", s(&t)), ("name", s(&n)), ("digest", s(&d))];
-            if let Some(k) = k {
-                entry.push(("kind", s(&k)));
-            }
-            if let Some(by) = superseded_by.get(&n) {
-                entry.push(("superseded_by", s(by)));
-            }
-            map(entry)
-        }).collect())),
-        ("integrity", map(vec![("value", s("sha256_of_these_root_bytes")), ("covers", Value::List(vec![s("this_root"), s("every_leaf_this_root_lists")]))])),
+        ("provenance", map(vec![
+            ("proposal", s(&a.proposal)),
+            ("baseline", s(&a.baseline)),
+            ("baseline_name", s(&a.baseline_name)),
+            ("proposed_by", s(&a.proposed_by)),
+            ("seals", Value::List(seals.iter().map(|(m, at)| s(&format!("{m}.{}", PARTS[*at]))).collect())),
+        ])),
+        ("members", Value::List(members)),
+        ("projections", Value::List(projections.into_iter().map(|p| p.1).collect())),
+        ("integrity", map(vec![("value", s("sha256_of_these_root_bytes")), ("covers", Value::List(vec![s("this_root"), s("every_part_this_root_lists"), s("every_leaf_this_root_lists")]))])),
     ]);
     let root_bytes = canonical(&root).map_err(|r| format!("the root has no canonical form: {}", r.0))?;
     Ok((root_bytes, leaves))
 }
 
-/// Seal into `<out>/<identity>/`. Write everything under a temporary name, then rename it, so a
-/// failure leaves no partial snapshot (GC-6). Return the identity.
-pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, String> {
+/// A seal's name: its release, then the first part it changes (D42). A domain proposal changes one
+/// part. A removal may reach a later part too, and the seal keeps the name of the first.
+fn seal_name(a: &Admitted) -> Result<String, String> {
+    let place = parts_by_kind(a)?;
+    let first = a.changed.iter().filter_map(|(_, k)| place.get(k)).filter_map(|p| PARTS.iter().position(|x| x == p)).min()
+        .ok_or("the proposal changes nothing, so its seal has no part to be named by")?;
+    Ok(format!("{}:{}", a.name, PARTS[first]))
+}
+
+/// Seal into the folder the seal's name gives, under `<out>`, and bind the name to the identity in
+/// the store's names index (D42). Write everything under a temporary name, then rename it, so a
+/// failure leaves no partial snapshot (GC-6). A development name, one with a release number 0,
+/// takes the new identity and replaces the old folder. Any other name binds one identity forever.
+/// Return the identity.
+pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<String, String> {
     // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
     // (A-7, A-15). Refuse before sealing anything when no key is given.
     let signed = a.all.get(&a.profile).is_some_and(signature::required);
@@ -208,60 +291,158 @@ pub fn seal(a: &Admitted, out: &Path, modules: Option<&Path>) -> Result<String, 
         (true, Some(k)) => Some(k.clone()),
         (false, _) => None,
     };
-    let (root, leaves) = build(a, modules)?;
+    let (root, leaves) = build(a, components)?;
     let id = digest(&root);
-    let heads = one_head(a, out, &id)?;
-    let target = out.join(&id);
-    if target.exists() {
+    let name = seal_name(a)?;
+    let mut index = names::read_index(out)?;
+    let target = out.join(names::folder(&name)?);
+    // A development name takes the new identity, and its old folder goes only once nothing can
+    // refuse the seal any more, just before the new folder takes its place.
+    let replace = match index.get(&name) {
+        Some(bound) if *bound != id && !names::development(&name)? => {
+            return Err(format!("{name} is bound to {bound}, and a released name binds one identity forever (D42)"));
+        }
+        Some(bound) => *bound != id,
+        None => false,
+    };
+    one_head(a, out, &id)?;
+    index.insert(name.clone(), id.clone());
+    if !replace && target.exists() {
+        names::write_index(out, &index)?;
         if let Some(k) = &key {
             signature::sign(&target, k)?;
         }
         accept(&target)?;
-        return heads(&id);
+        return Ok(id);
     }
     let tmp = out.join(format!(".{id}.partial"));
     let io = |e: std::io::Error| e.to_string();
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
+    // Each artifact and component is stored once (D43): in this system's folder under this
+    // release's number, unless a release down the baseline chain already keeps the same bytes,
+    // where every later seal reads it.
+    let own = Holder::of_name(out, &name)?;
+    let mut chain = vec![own.clone()];
+    if let Ok(b) = names::locate(out, &a.baseline) {
+        if b.join("root.json").is_file() {
+            for h in holders(&b)? {
+                if !chain.contains(&h) {
+                    chain.push(h);
+                }
+            }
+        }
+    }
+    let development = names::development(&name)?;
+    let mut to_store = Vec::new();
     for l in &leaves {
-        let path = tmp.join(leaf_path(l.kind, &l.name, l.artifact_kind.as_deref()).map_err(|r| r.0)?);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-        std::fs::write(path, &l.bytes).map_err(io)?;
+        if !shared(l.kind) {
+            let at = tmp.join(leaf_path(l.kind, &l.name, l.artifact_kind.as_deref(), own.release).map_err(|r| r.0)?);
+            std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
+            std::fs::write(at, &l.bytes).map_err(io)?;
+            continue;
+        }
+        let d = digest(&l.bytes);
+        let mut kept = false;
+        for h in &chain {
+            kept |= std::fs::read(h.system.join(h.path(l.kind, &l.name, l.artifact_kind.as_deref())?)).is_ok_and(|b| digest(&b) == d);
+        }
+        if kept {
+            continue;
+        }
+        let path = own.path(l.kind, &l.name, l.artifact_kind.as_deref())?;
+        if own.system.join(&path).exists() && !development {
+            return Err(format!("{name}: {} keeps another {} at {}, and a released name changes no stored leaf (D43)", own.system.display(), l.name, path.display()));
+        }
+        to_store.push((path, &l.bytes));
+    }
+    for (path, bytes) in to_store {
+        let at = own.system.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).map_err(io)?;
+        std::fs::write(at, bytes).map_err(io)?;
     }
     std::fs::write(tmp.join("root.json"), &root).map_err(io)?;
+    if replace && target.exists() {
+        std::fs::remove_dir_all(&target).map_err(io)?;
+    }
+    std::fs::create_dir_all(target.parent().unwrap()).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
+    names::write_index(out, &index)?;
+    // A development seal that replaced another leaves behind the leaves only the old seal listed.
+    for stale in unlisted(&own)? {
+        let at = own.system.join(stale);
+        std::fs::remove_file(&at).map_err(io)?;
+        // an artifact's folder that keeps no version any more goes with its last file
+        if let Some(folder) = at.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
     if let Some(k) = &key {
         signature::sign(&target, k)?;
     }
-    heads(&id)
+    Ok(id)
+}
+
+/// Seal a genesis in three steps, one part at a time: its policy, then its behavior on that, then its
+/// binding (D41). Each step seals a snapshot that holds the parts sealed so far, and names the step
+/// before it as its baseline. A part with nothing to seal seals nothing. Return the last identity.
+pub fn seal_in_parts(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<String, String> {
+    let place = parts_by_kind(a)?;
+    let mut baseline = a.baseline.clone();
+    let mut baseline_name = a.baseline_name.clone();
+    for (at, part) in PARTS.iter().enumerate() {
+        let changed: Vec<(String, String)> = a.changed.iter().filter(|(_, k)| place.get(k) == Some(part)).cloned().collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let mut all = Index::default();
+        for (id, b) in a.all.iter() {
+            let p = place.get(&kind_of(b)).ok_or_else(|| format!("{id} is of kind {}, which the vocabulary does not place", kind_of(b)))?;
+            if PARTS.iter().position(|x| x == p).unwrap() <= at {
+                all.insert(id.clone(), b.clone());
+            }
+        }
+        let mut systems: Vec<String> = if baseline == "none" { Vec::new() } else { changed.iter().filter_map(|(i, _)| i.split_once("::").map(|(ns, _)| ns.to_string())).collect() };
+        systems.sort();
+        systems.dedup();
+        let step = Admitted { all, profile: a.profile.clone(), vocabulary: a.vocabulary.clone(), proposal: a.proposal.clone(), name: a.name.clone(),
+                              baseline: baseline.clone(), baseline_name: baseline_name.clone(), proposed_by: a.proposed_by.clone(), systems, changed };
+        let id = seal(&step, out, components)?;
+        println!("sealed the {part} part: snapshot {id} as {}:{part}", a.name);
+        baseline = id;
+        baseline_name = format!("{}:{part}", a.name);
+    }
+    Ok(baseline)
 }
 
 /// Each system has one head (RP7). A snapshot that already holds a system's artifacts has at most
-/// one successor in that system's chain, which the store keeps in `successors/<baseline>/<system>`.
-/// Refuse a second, different successor before sealing anything: it would fork the chain. Sealing
-/// the same successor again changes nothing. A first seal on another system's snapshot, such as a
-/// domain's policy on the genesis, starts a chain and records nothing. Give the function that
-/// records the successors once the snapshot is sealed.
-fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<impl Fn(&str) -> Result<String, String>, String> {
-    let mut records = Vec::new();
-    for system in &a.systems {
-        let at = out.join("successors").join(&a.baseline).join(system);
-        match std::fs::read_to_string(&at) {
-            Ok(held) if held.trim() != id => {
-                return Err(format!("a second head: snapshot {} already leads to {} in the chain of {system}, and each system has one head (RP7)", a.baseline, held.trim()));
-            }
-            Ok(_) => {}
-            Err(_) => records.push(at),
+/// one successor in that system's chain. Refuse a second, different successor before sealing
+/// anything: it would fork the chain. Sealing the same successor again changes nothing. A first
+/// seal on another system's snapshot, such as a domain's policy on the genesis, starts a chain. The
+/// store keeps no record of successors: each root names its baseline and the systems it sealed, and
+/// the names index lists every root.
+fn one_head(a: &Admitted, out: &Path, id: &str) -> Result<(), String> {
+    if a.systems.is_empty() {
+        return Ok(());
+    }
+    for (name, other) in names::read_index(out)? {
+        if other == id {
+            continue;
+        }
+        let Ok(bytes) = names::folder(&name).and_then(|f| std::fs::read(out.join(f).join("root.json")).map_err(|e| e.to_string())) else {
+            continue;
+        };
+        let root = pgc_ri2_snapshot_format::from_canonical(&bytes).map_err(|r| format!("{name}: {}", r.0))?;
+        if root.at(&["provenance", "baseline"]).and_then(Value::as_str) != Some(a.baseline.as_str()) {
+            continue;
+        }
+        let sealed: Vec<String> = root.at(&["provenance", "seals"]).map(|v| v.strs().into_iter().filter_map(|s| s.split_once('.').map(|(m, _)| m.to_string())).collect()).unwrap_or_default();
+        if let Some(system) = a.systems.iter().find(|s| sealed.contains(s)) {
+            return Err(format!("a second head: snapshot {} already leads to {other} ({name}) in the chain of {system}, and each system has one head (RP7)", a.baseline));
         }
     }
-    Ok(move |id: &str| {
-        for at in &records {
-            std::fs::create_dir_all(at.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(at, id).map_err(|e| e.to_string())?;
-        }
-        Ok(id.to_string())
-    })
+    Ok(())
 }
 
 /// Check a sealed snapshot (SN-8): checks 1 to 5 of SPECIFICATION.md §4 come from the format
@@ -282,7 +463,7 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
     let (_, all) = load(dir)?;
     let vocabulary = all.get(claimed).and_then(|p| p.at(&["declaration", "refers_to", "kind_vocabulary"])).and_then(Value::as_str)
         .ok_or_else(|| format!("projections: {claimed} names no kind vocabulary"))?.to_string();
-    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), baseline: String::new(), proposed_by: String::new(), systems: Vec::new() };
+    let a = Admitted { all, profile: claimed.to_string(), vocabulary, proposal: String::new(), name: String::new(), baseline: String::new(), baseline_name: String::new(), proposed_by: String::new(), systems: Vec::new(), changed: Vec::new() };
     let (derived, _) = projection_leaves(&a)?;
     for l in derived {
         let held = accept::leaf(dir, &l.name).map_err(|e| format!("projections: {e}"))?;
@@ -294,20 +475,20 @@ fn projections_rederived(dir: &Path, claimed: &str) -> Result<(), String> {
 }
 
 /// Every component the snapshot binds in force is a component leaf whose digest is the bound
-/// module's, so the runtime loads modules only from the accepted snapshot (RP1, RP2).
+/// component's, so the runtime loads components only from the accepted snapshot (RP1, RP2).
 fn components_held(dir: &Path) -> Result<(), String> {
     let (_, all) = load(dir)?;
     // A platform side effect's component leaf shares its name with its artifact leaf, so the root is
     // read by type and name together.
     let root = pgc_ri2_snapshot_format::from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
-    let held: BTreeMap<String, String> = root.get("leaves").map(Value::list).unwrap_or(&[]).iter()
+    let held: BTreeMap<String, String> = listed(&root)?.iter()
         .filter(|l| l.get("type").and_then(Value::as_str) == Some("component"))
         .map(|l| (l.get("name").and_then(Value::as_str).unwrap_or("").to_string(), l.get("digest").and_then(Value::as_str).unwrap_or("").to_string()))
         .collect();
     for (name, d) in bound_components(&all)? {
         match held.get(&name) {
-            None => return Err(format!("components: {name} is bound to module {d}, and the snapshot holds no component leaf for it")),
-            Some(h) if *h != d => return Err(format!("components: {name} is bound to module {d}, and its component leaf holds {h}")),
+            None => return Err(format!("components: {name} is bound to component {d}, and the snapshot holds no component leaf for it")),
+            Some(h) if *h != d => return Err(format!("components: {name} is bound to component {d}, and its component leaf holds {h}")),
             _ => {}
         }
     }

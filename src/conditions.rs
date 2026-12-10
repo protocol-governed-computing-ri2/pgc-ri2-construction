@@ -78,7 +78,7 @@ const BUILT_IN: [&str; 15] = [
     "two_candidates_declare_one_identity", "vocabulary_not_named_by_profile",
 ];
 
-pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Value]) -> Ctx {
+pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Value], proposer: Option<&str>) -> Ctx {
     let all = V::Map(Rc::new(admitted.iter().map(|(i, b)| (i.clone(), from_value(b))).collect()));
     let vocab = admitted.get(vocabulary).and_then(|v| v.get("declaration")).map(from_value).unwrap_or(V::Null);
     Ctx {
@@ -88,6 +88,7 @@ pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Va
             ("vocabulary_id".into(), s(vocabulary)),
             ("profile_id".into(), s(profile)),
             ("proposed".into(), V::List(Rc::new(proposed.iter().map(from_value).collect()))),
+            ("proposer".into(), proposer.map(s).unwrap_or(V::Null)),
             ("built_in".into(), V::List(Rc::new(BUILT_IN.iter().map(|c| s(c)).collect()))),
         ],
         admitted: all,

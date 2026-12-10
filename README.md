@@ -26,8 +26,8 @@ cargo test
 
 ```sh
 target/release/construct <proposal.yaml> --evidence ../evidence
-target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --modules ../modules
-target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --modules ../modules
+target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --components ../component_cache
+target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --components ../component_cache
 target/release/construct --accept ../snapshots/<identity>
 ```
 
@@ -51,7 +51,7 @@ only those files, and refuses a file whose bytes differ from its digest.
 
 | Product | Where | Holds |
 |---|---|---|
-| Snapshot | `snapshots/<identity>/` | `root.json`, one leaf per artifact under `artifacts/<namespace>/<KIND>/<NAME>.json`, and the projections, including `addresses` and `execution_plan` |
+| Snapshot | `snapshots/<platform>.<n>/<system>/releases/<m>/<part>/` | `root.json` and the projections, including `addresses` and `execution_plan`. The system's folder above stores each version of each artifact once under `artifacts/<namespace>/<KIND>/<NAME>/<m>.json`, and each component under `components/<namespace>/<NAME>/<m>.wasm` (D43, D61) |
 | Record | `evidence/<digest>.json` | One determination record per proposal, in the shape `platform::PPCN_EVIDENCE_ATTESTATION_PROVENANCE` defines |
 
 `pgc-ri2-snapshot/SPECIFICATION.md` fixes the snapshot's bytes. Sealing the same proposal twice
@@ -77,12 +77,12 @@ it out of every projection.
 
 ## Agreement with the reference checker
 
-`tools/checker/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis
+`tools/lanes/check_lanes.py` in `pgc-ri2-transformation` reads the same rules for genesis
 proposals. The two readers must give the same report for every genesis proposal and every planted
 defect. From a platform folder:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/checker/parity.py ../../pgc-ri2-construction/target/release/construct \
+python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
   registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
