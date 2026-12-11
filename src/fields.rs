@@ -80,6 +80,46 @@ fn is_digest(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+/// Law O1: the definitions of one `fields` mapping hold positions 1 to n, each once, at every level.
+fn positions(defs: &Map, path: &str, found: &mut Vec<Finding>) {
+    let mut keys: Vec<&String> = defs.0.iter().map(|(k, _)| k).collect();
+    keys.sort();
+    let (mut nums, mut shown, mut whole) = (Vec::new(), Vec::new(), true);
+    for k in &keys {
+        match defs.get(k).and_then(|x| x.get("position")) {
+            Some(Value::Int(n)) => {
+                nums.push(*n);
+                shown.push(n.to_string());
+            }
+            None => {
+                whole = false;
+                shown.push("none".to_string());
+            }
+            Some(_) => {
+                whole = false;
+                shown.push("other".to_string());
+            }
+        }
+    }
+    nums.sort();
+    let n = keys.len() as i64;
+    if !whole || nums != (1..=n).collect::<Vec<i64>>() {
+        push(found, "misfit", path, format!("O1: the positions here are {}, and {n} fields take each number from 1 to {n} once", shown.join(", ")));
+    }
+    for k in &keys {
+        let Some(x) = defs.get(k) else { continue };
+        let mut subs = vec![x];
+        if let Some(Value::List(opts)) = x.get("options") {
+            subs.extend(opts.iter().filter(|o| o.as_map().is_some()));
+        }
+        for sub in subs {
+            if let Some(Value::Map(f)) = sub.get("fields") {
+                positions(f, &format!("{path}.{k}.fields"), found);
+            }
+        }
+    }
+}
+
 fn push(found: &mut Vec<Finding>, kind: &str, path: &str, detail: String) {
     found.push((kind.into(), path.into(), detail));
 }
@@ -164,9 +204,13 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
             }
             ok
         }
-        "field_definitions" => value
-            .as_map()
-            .is_some_and(|m| m.0.iter().all(|(_, x)| x.as_map().is_some_and(|xm| xm.contains("holds")))),
+        "field_definitions" => {
+            let ok = value.as_map().is_some_and(|m| m.0.iter().all(|(_, x)| x.as_map().is_some_and(|xm| xm.contains("holds"))));
+            if ok && matches!(d.get("positioned"), Some(Value::Bool(true))) {
+                positions(value.map(), path, found);
+            }
+            ok
+        }
         "kind_declaration" => true,
         other => {
             let shown = if other == "None" { "None".to_string() } else { crate::value::repr_str(other) };
