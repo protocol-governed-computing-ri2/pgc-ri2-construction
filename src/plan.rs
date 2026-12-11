@@ -142,13 +142,15 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     Some((component_id, component)) => {
                         let binding = one("domain_execution_runtime_binding", &["capability"], component_id)?;
                         let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
-                        // the fuel each run of the component gets (B1); a step without its binding yet gets none
-                        let budget = binding.and_then(|(_, b)| decl(b, &["budget"]).cloned()).unwrap_or(Value::Int(0));
+                        // the fuel each run of the component earns (B1); a step without its binding yet earns none
+                        let cost = |k: &str| binding.and_then(|(_, b)| decl(b, &[k]).cloned()).unwrap_or(Value::Int(0));
                         let mut h = vec![
                             ("component", n.id(component_id)?),
                             ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
                             ("module", s(&digest)),
-                            ("budget", budget),
+                            ("base", cost("base")),
+                            ("per_record", cost("per_record")),
+                            ("per_byte", cost("per_byte")),
                         ];
                         if kind(component) == "domain_capability_side_effect" {
                             let imports = decl(component, &["imports"]).map(Value::strs).unwrap_or_default();
