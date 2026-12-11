@@ -74,7 +74,10 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
     };
     let mut operations = Vec::new();
     for (ingress_id, ingress) in of_kind("transport_ingress") {
-        let public = text(ingress, &["operation_identity"]);
+        // the command path holds the public name and the authorization (T1); an ingress with no
+        // command path answers no operation, since only an event starts its runs
+        let Some(command) = decl(ingress, &["paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command")) else { continue };
+        let public = command.str_at(&["operation_identity"]).unwrap_or("");
         let ns = ingress_id.split("::").next().unwrap_or("");
         let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
             .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
@@ -85,7 +88,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             ("ingress", n.id(ingress_id)?),
             ("egress", match egress { Some(e) => n.id(e)?, None => Value::Int(0) }),
             ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
-            ("authorization", if decl(ingress, &["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
+            ("authorization", if command.at(&["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
             ("actors", Value::List(actors)),
         ]));
     }
@@ -139,10 +142,15 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     Some((component_id, component)) => {
                         let binding = one("domain_execution_runtime_binding", &["capability"], component_id)?;
                         let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
+                        // the fuel each run of the component earns (B1); a step without its binding yet earns none
+                        let cost = |k: &str| binding.and_then(|(_, b)| decl(b, &[k]).cloned()).unwrap_or(Value::Int(0));
                         let mut h = vec![
                             ("component", n.id(component_id)?),
                             ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
                             ("module", s(&digest)),
+                            ("base", cost("base")),
+                            ("per_record", cost("per_record")),
+                            ("per_byte", cost("per_byte")),
                         ];
                         if kind(component) == "domain_capability_side_effect" {
                             let imports = decl(component, &["imports"]).map(Value::strs).unwrap_or_default();
