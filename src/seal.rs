@@ -72,7 +72,9 @@ fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String>
     for e in vocab.list() {
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
         let group = e.get("lane").or_else(|| e.get("part")).and_then(Value::as_str).unwrap_or("");
-        let part = PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied()
+        // a federation policy kind seals in the manifest part; every other lane or part ends in its part
+        let part = if group == "federation_policy" { Some(pgc_ri2_snapshot_format::names::MANIFEST) } else { None };
+        let part = part.or_else(|| PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied())
             .ok_or_else(|| format!("kind {kind} names neither a lane nor a binding part"))?;
         out.insert(kind, part);
     }

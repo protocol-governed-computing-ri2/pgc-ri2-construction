@@ -791,7 +791,57 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let by_cond = rows_by_condition(&base);
     let baseline_name = pgc_ri2_snapshot_format::names::placed(&snap).map(|p| p.1).unwrap_or_default();
     let (code, admitted) = judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det);
+    if code == 0 {
+        let broken = federation_members(prop, candidate_files, blocks, dir);
+        if !broken.is_empty() {
+            println!("\nthe federation's members, looked up in the store");
+            for (manifest, why) in &broken {
+                println!("  refused {manifest} · F1: {why}");
+                det.violations.push((F1_ROW.to_string(), crate::record::violation(manifest, "federation_member_unresolved", "declaration.members")));
+            }
+            return (1, None);
+        }
+    }
     (code, admitted.map(|a| crate::seal::Admitted { baseline_name, ..a }))
+}
+
+/// The row a refused federation member falls under: a reference must resolve before anything that
+/// depends on it.
+const F1_ROW: &str = "platform::PPCN_ARCHITECTURAL_INVARIANTS#AI-5";
+
+/// F1: each member of each federation manifest the proposal carries is a sealed domain binding. The
+/// store holds it under the member's release name, it passes acceptance, and its release stands on
+/// the platform release the manifest seals against. Each refusal names the manifest and the member.
+fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, store: &Path) -> Vec<(String, String)> {
+    let mut broken = Vec::new();
+    let own = show(prop.get("name"));
+    let platform = own.split_once('@').map(|(_, p)| p.to_string()).unwrap_or_default();
+    let index = pgc_ri2_snapshot_format::names::read_index(store).unwrap_or_default();
+    for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "federation_manifest") {
+        let manifest = show(b.at(&["envelope", "identity"]));
+        for m in b.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+            let (domain, release, binding) = (show(m.get("domain")), show(m.get("release")), show(m.get("binding")));
+            let why = match pgc_ri2_snapshot_format::names::parse_release(&release) {
+                Err(e) => Some(e),
+                Ok((r, _)) if r.system != domain => Some(format!("member {domain} names release {release}, which is another domain's")),
+                Ok((_, p)) if p.as_ref().map(|p| format!("{}.{}", p.system, p.number)) != Some(platform.clone()) => {
+                    Some(format!("member {domain} stands on another platform than {platform}: {release}"))
+                }
+                Ok(_) => match index.get(&format!("{release}:binding")) {
+                    None => Some(format!("member {domain}: the store holds no binding seal named {release}:binding")),
+                    Some(id) if *id != binding => Some(format!("member {domain}: the store binds {release}:binding to {id}, not {binding}")),
+                    Some(_) => match pgc_ri2_snapshot_format::names::locate(store, &binding).map_err(|e| e.to_string()).and_then(|d| crate::seal::accept(&d).map(|_| ())) {
+                        Err(e) => Some(format!("member {domain}: its binding {binding} fails acceptance: {e}")),
+                        Ok(()) => None,
+                    },
+                },
+            };
+            if let Some(why) = why {
+                broken.push((manifest.clone(), why));
+            }
+        }
+    }
+    broken
 }
 
 /// The closure a record names: each policy artifact in force, with its authority, and the
