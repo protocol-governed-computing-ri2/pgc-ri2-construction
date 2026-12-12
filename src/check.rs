@@ -796,7 +796,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
         if !broken.is_empty() {
             println!("\nthe federation's members, looked up in the store");
             for (manifest, why) in &broken {
-                println!("  refused {manifest} · F1: {why}");
+                println!("  refused {manifest} · {}", if why.starts_with("F3:") || why.starts_with("F4:") || why.starts_with("F1:") { why.clone() } else { format!("F1: {why}") });
                 det.violations.push((F1_ROW.to_string(), crate::record::violation(manifest, "federation_member_unresolved", "declaration.members")));
             }
             return (1, None);
@@ -840,8 +840,73 @@ fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMa
                 broken.push((manifest.clone(), why));
             }
         }
+        if broken.is_empty() {
+            broken.extend(federation_subscriptions(b, store).into_iter().map(|w| (manifest.clone(), w)));
+        }
     }
     broken
+}
+
+/// F3 and F4: each subscription joins an event its publisher's sealed binding publishes to a member
+/// event path in its subscriber's sealed binding that takes only what the event carries, and each
+/// member event path of each member is listed as a subscription. Each finding starts with its law.
+fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut members: HashMap<String, crate::fields::Index> = HashMap::new();
+    for m in manifest.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+        let (domain, binding) = (show(m.get("domain")), show(m.get("binding")));
+        match pgc_ri2_snapshot_format::names::locate(store, &binding).map_err(|e| e.to_string()).and_then(|d| crate::seal::load(&d)) {
+            Ok((_, index)) => {
+                members.insert(domain, index);
+            }
+            Err(e) => found.push(format!("F1: member {domain}: its binding {binding} does not load: {e}")),
+        }
+    }
+    let paths_of = |index: &crate::fields::Index, ns: &str| -> Vec<Value> {
+        index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "transport_ingress")
+            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("member_event").cloned()).collect::<Vec<_>>())
+            .collect()
+    };
+    let subs: Vec<(String, String, String)> = manifest.at(&["declaration", "subscriptions"]).map(Value::list).unwrap_or(&[]).iter()
+        .map(|x| (show(x.get("publisher")), show(x.get("event")), show(x.get("subscriber")))).collect();
+    for (publisher, event, subscriber) in &subs {
+        let (Some(p), Some(sub)) = (members.get(publisher), members.get(subscriber)) else {
+            found.push(format!("F3: the subscription to {event} names {publisher} and {subscriber}, and the manifest lists no such member"));
+            continue;
+        };
+        let id = format!("{publisher}::DBEV_{}", event.to_uppercase());
+        let Some(ev) = p.get(&id).filter(|e| e.at(&["declaration", "published"]) == Some(&Value::Bool(true))) else {
+            found.push(format!("F3: {subscriber} subscribes to {id}, which {publisher}'s binding does not publish"));
+            continue;
+        };
+        let takes: Vec<Value> = paths_of(sub, subscriber).into_iter().filter(|m| show(m.get("from")) == *publisher && show(m.get("event")) == *event).collect();
+        if takes.is_empty() {
+            found.push(format!("F3: {subscriber} subscribes to {id}, and no member event path of its binding takes it"));
+        }
+        for path in &takes {
+            for i in path.get("inputs").map(Value::list).unwrap_or(&[]) {
+                let Some(carried) = i.get("carried").and_then(Value::as_str) else { continue };
+                let carries = ev.at(&["declaration", "carries", carried]);
+                let field_ok = match i.get("field").and_then(Value::as_str) {
+                    None => true,
+                    Some(f) => carries.and_then(|c| c.get("with")).map(Value::list).unwrap_or(&[]).iter().any(|w| w.as_str() == Some(f)),
+                };
+                if carries.is_none() || !field_ok {
+                    found.push(format!("F3: {subscriber} takes {} from {id}, which the event does not carry", show(i.get("input"))));
+                }
+            }
+        }
+    }
+    for (domain, index) in &members {
+        for path in paths_of(index, domain) {
+            let key = (show(path.get("from")), show(path.get("event")), domain.clone());
+            if !subs.contains(&key) {
+                found.push(format!("F4: {domain} takes {} from {}, and the manifest lists no such subscription", key.1, key.0));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The closure a record names: each policy artifact in force, with its authority, and the
