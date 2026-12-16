@@ -140,6 +140,8 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     ("record_type", n.id(record_type)?),
                     ("guard", Value::List(guard)),
                     ("erases", Value::List(erases)),
+                    ("visible", Value::List(step.get("visible").map(Value::strs).unwrap_or_default().into_iter().map(|f| n.word(f)).collect())),
+                    ("at_most", Value::Int(match step.get("at_most") { Some(Value::Int(k)) => *k, _ => 0 })),
                 ])
             } else if checks {
                 let mut rules = Vec::new();
