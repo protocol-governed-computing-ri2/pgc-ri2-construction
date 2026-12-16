@@ -183,7 +183,7 @@ tests/
 
 ```sh
 cargo test
-cd ~/protocol-governed-computing-ri2 && bash .github/process/regression.sh
+cd ~/protocol-governed-computing-ri2 && bash pgc-ri2-conformance/conform.sh
 ```
 
 The regression runs three sets of planted defects against construction: parity, which compares it
