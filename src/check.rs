@@ -791,7 +791,191 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let by_cond = rows_by_condition(&base);
     let baseline_name = pgc_ri2_snapshot_format::names::placed(&snap).map(|p| p.1).unwrap_or_default();
     let (code, admitted) = judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det);
+    if code == 0 {
+        let federation: Vec<&Value> = candidate_files.iter().filter_map(|f| blocks.get(f))
+            .filter(|b| matches!(kind_of(b), "federation_manifest" | "federation_profile")).collect();
+        let mut broken = federation_members(prop, candidate_files, blocks, dir);
+        if let (Some(first), Some(why)) = (federation.first(), federation_version(prop, dir)) {
+            broken.push((show(first.at(&["envelope", "identity"])), why));
+        }
+        if !broken.is_empty() {
+            println!("\nthe federation's members, looked up in the store");
+            for (manifest, why) in &broken {
+                let why = if ["F1:", "F3:", "F4:", "F5:", "F6:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
+                println!("  refused {manifest} · {why}");
+                let (row, condition, at) = if why.starts_with("F5:") {
+                    (F5_ROW, "manifest_version_out_of_order", "envelope.identity")
+                } else {
+                    (F1_ROW, "federation_member_unresolved", "declaration.members")
+                };
+                det.violations.push((row.to_string(), crate::record::violation(manifest, condition, at)));
+            }
+            return (1, None);
+        }
+        for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "federation_manifest") {
+            let authorities = federation_authorities(b, dir);
+            let what = if authorities.len() > 1 { "a federation" } else { "a composition" };
+            println!("\n{} composes its members under {} authorities, so it is {what}: {}", show(b.at(&["envelope", "identity"])), authorities.len(),
+                     authorities.into_iter().collect::<Vec<_>>().join(", "));
+        }
+    }
     (code, admitted.map(|a| crate::seal::Admitted { baseline_name, ..a }))
+}
+
+/// The row a refused federation member falls under: a reference must resolve before anything that
+/// depends on it.
+const F1_ROW: &str = "platform::PPCN_ARCHITECTURAL_INVARIANTS#AI-5";
+
+/// The row a manifest version out of order falls under: each snapshot names the snapshot it replaces.
+const F5_ROW: &str = "platform::PPCN_SUPERSESSION#SU-13";
+
+/// F5: each manifest version replaces the one before it. Version 0 seals on the genesis of the
+/// platform release it names. Version `n` seals on the store's version `n-1` of the same federation,
+/// so the seal's baseline names the version it replaces.
+fn federation_version(prop: &Value, store: &Path) -> Option<String> {
+    let (own, baseline) = (show(prop.get("name")), show(prop.get("baseline")));
+    let (r, p) = match pgc_ri2_snapshot_format::names::parse_release(&own) {
+        Ok((r, Some(p))) => (r, p),
+        Ok(_) => return Some(format!("F5: the manifest version {own} names no platform release")),
+        Err(e) => return Some(format!("F5: {e}")),
+    };
+    let (wanted, what) = if r.number == 0 {
+        (format!("{}.{}:binding", p.system, p.number), "the genesis".to_string())
+    } else {
+        (format!("{}.{}@{}.{}:manifest", r.system, r.number - 1, p.system, p.number), format!("version {}", r.number - 1))
+    };
+    let index = pgc_ri2_snapshot_format::names::read_index(store).unwrap_or_default();
+    match index.get(&wanted) {
+        None => Some(format!("F5: {own} replaces {what}, and the store holds no seal named {wanted}")),
+        Some(id) if *id != baseline => Some(format!("F5: {own} seals on {what}, {wanted} {id}, and its baseline is {baseline}")),
+        Some(_) => None,
+    }
+}
+
+/// The authority each member's sealed profile answers to: the authority it is a concern of, or its
+/// own domain authority. One authority makes a composition; two or more, a federation.
+fn federation_authorities(manifest: &Value, store: &Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for m in manifest.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+        let (domain, binding) = (show(m.get("domain")), show(m.get("binding")));
+        let Ok((_, index)) = pgc_ri2_snapshot_format::names::locate(store, &binding).map_err(|e| e.to_string()).and_then(|d| crate::seal::load(&d)) else { continue };
+        let claim = index.get(&format!("{domain}::DPNP_{}", domain.to_uppercase())).and_then(|p| p.at(&["declaration", "authority_claim"]));
+        match claim.and_then(|c| c.get("concern_of")) {
+            Some(of) => out.insert(show(Some(of))),
+            None => out.insert(format!("{domain}::DPAU_{}", domain.to_uppercase())),
+        };
+    }
+    out
+}
+
+/// F1: each member of each federation manifest the proposal carries is a sealed domain binding. The
+/// store holds it under the member's release name, it passes acceptance, and its release stands on
+/// the platform release the manifest seals against. Each refusal names the manifest and the member.
+fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, store: &Path) -> Vec<(String, String)> {
+    let mut broken = Vec::new();
+    let own = show(prop.get("name"));
+    let platform = own.split_once('@').map(|(_, p)| p.to_string()).unwrap_or_default();
+    let index = pgc_ri2_snapshot_format::names::read_index(store).unwrap_or_default();
+    for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "federation_manifest") {
+        let manifest = show(b.at(&["envelope", "identity"]));
+        for m in b.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+            let (domain, release, binding) = (show(m.get("domain")), show(m.get("release")), show(m.get("binding")));
+            let why = match pgc_ri2_snapshot_format::names::parse_release(&release) {
+                Err(e) => Some(e),
+                Ok((r, _)) if r.system != domain => Some(format!("member {domain} names release {release}, which is another domain's")),
+                Ok((_, p)) if p.as_ref().map(|p| format!("{}.{}", p.system, p.number)) != Some(platform.clone()) => {
+                    Some(format!("member {domain} stands on another platform than {platform}: {release}"))
+                }
+                Ok(_) => match index.get(&format!("{release}:binding")) {
+                    None => Some(format!("member {domain}: the store holds no binding seal named {release}:binding")),
+                    Some(id) if *id != binding => Some(format!("member {domain}: the store binds {release}:binding to {id}, not {binding}")),
+                    Some(_) => match pgc_ri2_snapshot_format::names::locate(store, &binding).map_err(|e| e.to_string()).and_then(|d| crate::seal::accept(&d).map(|_| ())) {
+                        Err(e) => Some(format!("member {domain}: its binding {binding} fails acceptance: {e}")),
+                        Ok(()) => None,
+                    },
+                },
+            };
+            if let Some(why) = why {
+                broken.push((manifest.clone(), why));
+            }
+        }
+        if broken.is_empty() {
+            broken.extend(federation_subscriptions(b, store).into_iter().map(|w| (manifest.clone(), w)));
+        }
+    }
+    broken
+}
+
+/// F3, F4 and F6: each subscription joins an event its publisher's sealed binding publishes to a
+/// member event path in its subscriber's sealed binding that takes only what the event carries; each
+/// member event path of each member is listed as a subscription; and each member's sealed profile
+/// accepts the federation. Each finding starts with its law.
+fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut members: HashMap<String, crate::fields::Index> = HashMap::new();
+    for m in manifest.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+        let (domain, binding) = (show(m.get("domain")), show(m.get("binding")));
+        match pgc_ri2_snapshot_format::names::locate(store, &binding).map_err(|e| e.to_string()).and_then(|d| crate::seal::load(&d)) {
+            Ok((_, index)) => {
+                members.insert(domain, index);
+            }
+            Err(e) => found.push(format!("F1: member {domain}: its binding {binding} does not load: {e}")),
+        }
+    }
+    // F6: each member's own sealed profile accepts the federation the manifest composes
+    let federation = show(manifest.at(&["declaration", "federation"])).split("::").next().unwrap_or_default().to_string();
+    for (domain, index) in &members {
+        let accepts = index.get(&format!("{domain}::DPNP_{}", domain.to_uppercase())).and_then(|p| p.at(&["declaration", "federations"]))
+            .map(Value::list).unwrap_or(&[]).iter().any(|f| f.as_str() == Some(federation.as_str()));
+        if !accepts {
+            found.push(format!("F6: member {domain} does not accept {federation}: its sealed profile names no such federation"));
+        }
+    }
+    let paths_of = |index: &crate::fields::Index, ns: &str| -> Vec<Value> {
+        index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "transport_ingress")
+            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("member_event").cloned()).collect::<Vec<_>>())
+            .collect()
+    };
+    let subs: Vec<(String, String, String)> = manifest.at(&["declaration", "subscriptions"]).map(Value::list).unwrap_or(&[]).iter()
+        .map(|x| (show(x.get("publisher")), show(x.get("event")), show(x.get("subscriber")))).collect();
+    for (publisher, event, subscriber) in &subs {
+        let (Some(p), Some(sub)) = (members.get(publisher), members.get(subscriber)) else {
+            found.push(format!("F3: the subscription to {event} names {publisher} and {subscriber}, and the manifest lists no such member"));
+            continue;
+        };
+        let id = format!("{publisher}::DBEV_{}", event.to_uppercase());
+        let Some(ev) = p.get(&id).filter(|e| e.at(&["declaration", "published"]) == Some(&Value::Bool(true))) else {
+            found.push(format!("F3: {subscriber} subscribes to {id}, which {publisher}'s binding does not publish"));
+            continue;
+        };
+        let takes: Vec<Value> = paths_of(sub, subscriber).into_iter().filter(|m| show(m.get("from")) == *publisher && show(m.get("event")) == *event).collect();
+        if takes.is_empty() {
+            found.push(format!("F3: {subscriber} subscribes to {id}, and no member event path of its binding takes it"));
+        }
+        for path in &takes {
+            for i in path.get("inputs").map(Value::list).unwrap_or(&[]) {
+                let Some(carried) = i.get("carried").and_then(Value::as_str) else { continue };
+                let carries = ev.at(&["declaration", "carries", carried]);
+                let field_ok = match i.get("field").and_then(Value::as_str) {
+                    None => true,
+                    Some(f) => carries.and_then(|c| c.get("with")).map(Value::list).unwrap_or(&[]).iter().any(|w| w.as_str() == Some(f)),
+                };
+                if carries.is_none() || !field_ok {
+                    found.push(format!("F3: {subscriber} takes {} from {id}, which the event does not carry", show(i.get("input"))));
+                }
+            }
+        }
+    }
+    for (domain, index) in &members {
+        for path in paths_of(index, domain) {
+            let key = (show(path.get("from")), show(path.get("event")), domain.clone());
+            if !subs.contains(&key) {
+                found.push(format!("F4: {domain} takes {} from {}, and the manifest lists no such subscription", key.1, key.0));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The closure a record names: each policy artifact in force, with its authority, and the
