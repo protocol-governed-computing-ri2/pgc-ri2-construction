@@ -103,7 +103,10 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            let contract_id = step.str_at(&["contract"]).unwrap_or("");
+            // a step names a capability contract, or a state workflow (design 3b, D104). Either one's
+            // identity is the step's address, which `next` routes to
+            let state_id = step.str_at(&["state"]);
+            let contract_id = step.str_at(&["contract"]).or(state_id).unwrap_or("");
             let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
             let step_inputs: Vec<Value> = step.get("inputs").map(Value::list).unwrap_or(&[]).iter().map(|i| -> Result<Value, String> {
                 let from = i.str_at(&["from"]).unwrap_or("");
@@ -121,7 +124,24 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 })
             }).collect::<Result<_, _>>()?;
             let checks = decl(contract, &["blocks"]).map(Value::strs).unwrap_or_default().contains(&"check");
-            let handler = if checks {
+            let handler = if state_id.is_some() {
+                let record_type = step.str_at(&["record_type"]).unwrap_or("");
+                let guard: Vec<Value> = step.get("guard").map(Value::list).unwrap_or(&[]).iter().map(|g| -> Result<Value, String> {
+                    let mut alt = Vec::new();
+                    if let Some(c) = g.str_at(&["caller_is"]) { alt.push(("caller_is", s(c))); }
+                    if let Some(f) = g.str_at(&["field"]) { alt.push(("field", n.word(f))); }
+                    if let Some(e) = g.str_at(&["equals"]) { alt.push(("equals", n.word(e))); }
+                    if let Some(states) = g.get("in_state") { alt.push(("in_state", Value::List(states.strs().into_iter().map(|x| n.word(x)).collect()))); }
+                    Ok(map(alt))
+                }).collect::<Result<_, _>>()?;
+                let erases: Vec<Value> = step.get("erases").map(Value::strs).unwrap_or_default().into_iter().map(|f| n.word(f)).collect();
+                map(vec![
+                    ("state", n.word(text(contract, &["verb"]))),
+                    ("record_type", n.id(record_type)?),
+                    ("guard", Value::List(guard)),
+                    ("erases", Value::List(erases)),
+                ])
+            } else if checks {
                 let mut rules = Vec::new();
                 for (c_id, c) in of_kind("domain_constitution").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::"))) {
                     for cond in decl(c, &["conditions"]).map(Value::list).unwrap_or(&[]) {
@@ -172,7 +192,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             };
             steps.push(map(vec![("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
         }
-        let first = steps_in.first().and_then(|s| s.str_at(&["contract"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
+        let first = steps_in.first().and_then(|s| s.str_at(&["contract"]).or(s.str_at(&["state"]))).ok_or_else(|| format!("{workflow_id} has no step"))?;
         let classes: Vec<Value> = match live.get(&text(workflow, &["egress"]).to_string()) {
             Some(e) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect(),
