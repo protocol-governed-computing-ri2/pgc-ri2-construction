@@ -103,8 +103,9 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            // a step names a capability contract, or a state workflow (design 3b, D104). Either one's
-            // identity is the step's address, which `next` routes to
+            // a step names a capability contract, or a state workflow (design 3b, D104), and its own
+            // identity, a word, which is its address: `next` routes to it and an input names it (S6)
+            let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
             let contract_id = step.str_at(&["contract"]).or(state_id).unwrap_or("");
             let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
@@ -112,14 +113,14 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 let from = i.str_at(&["from"]).unwrap_or("");
                 Ok(map(vec![
                     ("input", n.word(i.str_at(&["input"]).unwrap_or(""))),
-                    ("from", if from == "request" { Value::Int(0) } else { n.id(from)? }),
+                    ("from", if from == "request" { Value::Int(0) } else { n.word(from) }),
                     ("field", n.word(i.str_at(&["field"]).unwrap_or(""))),
                 ]))
             }).collect::<Result<_, _>>()?;
             let on: Vec<Value> = step.get("on").map(Value::list).unwrap_or(&[]).iter().map(|o| -> Result<Value, String> {
                 let outcome = n.word(o.str_at(&["outcome"]).unwrap_or(""));
                 Ok(match o.get("next") {
-                    Some(Value::Str(next)) => map(vec![("outcome", outcome), ("next", n.id(next)?)]),
+                    Some(Value::Str(next)) => map(vec![("outcome", outcome), ("next", n.word(next))]),
                     other => map(vec![("outcome", outcome), ("end", n.word(other.and_then(|v| v.str_at(&["end"])).unwrap_or("")))]),
                 })
             }).collect::<Result<_, _>>()?;
@@ -195,9 +196,9 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     }
                 }
             };
-            steps.push(map(vec![("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
+            steps.push(map(vec![("step", step_word), ("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
         }
-        let first = steps_in.first().and_then(|s| s.str_at(&["contract"]).or(s.str_at(&["state"]))).ok_or_else(|| format!("{workflow_id} has no step"))?;
+        let first = steps_in.first().and_then(|s| s.str_at(&["step"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
         let classes: Vec<Value> = match live.get(&text(workflow, &["egress"]).to_string()) {
             Some(e) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect(),
@@ -206,7 +207,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         workflows.push(map(vec![
             ("workflow", n.id(workflow_id)?),
             ("inputs", Value::List(inputs)),
-            ("first", n.id(first)?),
+            ("first", n.word(first)),
             ("steps", Value::List(steps)),
             ("classes", Value::List(classes)),
         ]));
