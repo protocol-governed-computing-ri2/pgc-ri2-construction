@@ -107,8 +107,8 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             // identity, a word, which is its address: `next` routes to it and an input names it (S6)
             let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
+            let ask_id = step.str_at(&["ask"]);
             let contract_id = step.str_at(&["contract"]).or(state_id).unwrap_or("");
-            let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
             let step_inputs: Vec<Value> = step.get("inputs").map(Value::list).unwrap_or(&[]).iter().map(|i| -> Result<Value, String> {
                 let from = i.str_at(&["from"]).unwrap_or("");
                 Ok(map(vec![
@@ -124,6 +124,16 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     other => map(vec![("outcome", outcome), ("end", n.word(other.and_then(|v| v.str_at(&["end"])).unwrap_or("")))]),
                 })
             }).collect::<Result<_, _>>()?;
+            // an ask step names another member's interactive service, which this snapshot does not
+            // hold: the plan keeps its identity as text, and the reply fields the run uses (S11)
+            if let Some(ask) = ask_id {
+                let gives: Vec<Value> = step.get("gives").and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default()
+                    .iter().map(|g| n.word(g)).collect();
+                steps.push(map(vec![("step", step_word), ("contract", Value::Int(0)), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)),
+                    ("handler", map(vec![("ask", s(ask)), ("gives", Value::List(gives))]))]));
+                continue;
+            }
+            let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
             let checks = decl(contract, &["blocks"]).map(Value::strs).unwrap_or_default().contains(&"check");
             let handler = if state_id.is_some() {
                 let record_type = step.str_at(&["record_type"]).unwrap_or("");
