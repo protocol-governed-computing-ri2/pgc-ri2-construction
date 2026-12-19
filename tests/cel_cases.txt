@@ -65,3 +65,8 @@ true	reachable([], ['a', 'a']) == ['a']	{}
 false	'c' in reachable(e, ['a'])	{e: [[a, b], [c, a]]}
 fault	size(reachable(e, ['a'])) > 0	{e: [[a, b, c]]}
 fault	size(reachable(e, ['a'])) > 0	{e: "a"}
+# An identity's namespace: the part before `::`
+true	identity_namespace(id) == "web_contacts"	{id: "web_contacts::DBWF_REGISTER_CONTACT"}
+true	identity_namespace(id) + "_domain_owner" == "web_contacts_domain_owner"	{id: "web_contacts::DPNP_WEB_CONTACTS"}
+false	identity_namespace(id) == "platform"	{id: "web_contacts::DBWF_REGISTER_CONTACT"}
+fault	identity_namespace(id) == "x"	{id: "no namespace here"}
