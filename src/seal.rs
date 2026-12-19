@@ -296,7 +296,7 @@ pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<Strin
     let (root, leaves) = build(a, components)?;
     let id = digest(&root);
     let name = seal_name(a)?;
-    let mut index = names::read_index(out)?;
+    let index = names::read_index(out)?;
     let target = out.join(names::folder(&name)?);
     // A development name takes the new identity, and its old folder goes only once nothing can
     // refuse the seal any more, just before the new folder takes its place.
@@ -308,9 +308,8 @@ pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<Strin
         None => false,
     };
     one_head(a, out, &id)?;
-    index.insert(name.clone(), id.clone());
     if !replace && target.exists() {
-        names::write_index(out, &index)?;
+        names::bind(out, &name, &id)?;
         if let Some(k) = &key {
             signature::sign(&target, k)?;
         }
@@ -370,7 +369,8 @@ pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<Strin
     }
     std::fs::create_dir_all(target.parent().unwrap()).map_err(io)?;
     std::fs::rename(&tmp, &target).map_err(io)?;
-    names::write_index(out, &index)?;
+    // the store's lock guards the index, since another seal may bind its own name at the same time
+    names::bind(out, &name, &id)?;
     // A development seal that replaced another leaves behind the leaves only the old seal listed.
     for stale in unlisted(&own)? {
         let at = own.system.join(stale);
