@@ -978,14 +978,18 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             }
         }
     }
-    // F7: each permitted request joins a caller that requests or asks it to a provider that serves it
+    // F7: each permitted request joins a caller that requests or asks it to a provider that serves it.
+    // An actor the platform signs in through another member's service asks it too (D138)
     let asked_by = |index: &crate::fields::Index, ns: &str| -> std::collections::BTreeSet<String> {
+        let signs_in = index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "actor")
+            .filter_map(|(_, b)| b.at(&["declaration", "signs_in_through"]).map(|c| show(Some(c))));
         index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "workflow")
             .flat_map(|(_, b)| {
                 let requests = b.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")));
                 let asks = b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)));
                 requests.chain(asks).collect::<Vec<_>>()
             })
+            .chain(signs_in)
             .collect()
     };
     let permits: Vec<(String, String)> = manifest.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter()
