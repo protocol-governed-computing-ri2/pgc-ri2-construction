@@ -57,9 +57,13 @@ pub fn scalar(s: &str) -> Result<Value, String> {
     if s == "true" || s == "false" {
         return Ok(Value::Bool(s == "true"));
     }
+    // a whole number: ASCII digits within the range the canonical form keeps exactly, as the
+    // checker reads one; anything else stays text (H15)
     if is_int(s) {
-        if let Ok(i) = s.parse() {
-            return Ok(Value::Int(i));
+        if let Ok(i) = s.parse::<i64>() {
+            if i.unsigned_abs() <= (1u64 << 53) - 1 {
+                return Ok(Value::Int(i));
+            }
         }
     }
     Ok(Value::Str(s.to_string()))
@@ -73,7 +77,7 @@ fn indent_of(line: &str) -> usize {
 fn starts_with_key(rest: &str) -> bool {
     let mut chars = rest.char_indices();
     match chars.next() {
-        Some((_, c)) if c.is_alphabetic() || c == '_' => {}
+        Some((_, c)) if c.is_ascii_alphabetic() || c == '_' => {}
         _ => return false,
     }
     for (i, c) in chars {
@@ -81,7 +85,7 @@ fn starts_with_key(rest: &str) -> bool {
             let after = &rest[i + 1..];
             return after.is_empty() || after.starts_with(' ');
         }
-        if !(c.is_alphanumeric() || c == '_' || c == '.') {
+        if !(c.is_ascii_alphanumeric() || c == '_' || c == '.') {
             return false;
         }
     }
@@ -161,4 +165,20 @@ pub fn blocks_in(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod shared_fixtures {
+    /// Construction reads each shared fixture as the checker does (H15).
+    #[test]
+    fn both_readers_read_the_fixtures_alike() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../pgc-ri2-transformation/tools/tests/YAML_FIXTURES.json");
+        let bytes = std::fs::read(path).unwrap();
+        let cases = pgc_ri2_snapshot_format::from_canonical(&bytes).unwrap();
+        for c in cases.list() {
+            let yaml = c.str_at(&["yaml"]).unwrap();
+            let got = pgc_ri2_snapshot_format::canonical_value(&super::read(yaml, false).unwrap()).unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), c.str_at(&["reads"]).unwrap(), "{yaml:?}");
+        }
+    }
 }
