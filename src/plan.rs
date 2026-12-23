@@ -74,8 +74,8 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
     };
     let mut operations = Vec::new();
     for (ingress_id, ingress) in of_kind("transport_ingress") {
-        // the command path holds the public name and the authorization (T1); an ingress with no
-        // command path answers no operation, since only an event starts its runs
+        // the command path holds the public name (T1); an ingress with no command path answers no
+        // operation, since only an event starts its runs
         let Some(command) = decl(ingress, &["paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command")) else { continue };
         let public = command.str_at(&["operation_identity"]).unwrap_or("");
         let ns = ingress_id.split("::").next().unwrap_or("");
@@ -83,12 +83,15 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
         let workflow = one("workflow", &["ingress"], ingress_id)?;
         let egress = workflow.map(|(_, w)| text(w, &["egress"])).filter(|e| live.contains_key(&e.to_string()));
+        // the workflow's security binding holds every grant that lets it start; before the binding
+        // seals the plan names none, and execution starts no run (T3)
+        let security = match workflow { Some((w, _)) => one("domain_security_binding", &["workflow"], w)?, None => None };
         operations.push(map(vec![
             ("operation", n.word(public)),
             ("ingress", n.id(ingress_id)?),
             ("egress", match egress { Some(e) => n.id(e)?, None => Value::Int(0) }),
             ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
-            ("authorization", if command.at(&["authorization", "when"]).is_some() { n.id(ingress_id)? } else { Value::Int(0) }),
+            ("security", match security { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
             ("actors", Value::List(actors)),
         ]));
     }
