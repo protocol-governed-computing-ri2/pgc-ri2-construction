@@ -64,18 +64,17 @@ struct Leaf {
     bytes: Vec<u8>,
 }
 
-/// The part each kind belongs to, read from the kind vocabulary: its lane's part, or its binding
-/// part (D41).
+/// The part each kind seals in, read from the kind vocabulary: the part its lane names (D41, D152).
 fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String> {
     let vocab = a.all.get(&a.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).ok_or("the vocabulary is not admitted")?;
     let mut out = BTreeMap::new();
     for e in vocab.list() {
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
-        let group = e.get("lane").or_else(|| e.get("part")).and_then(Value::as_str).unwrap_or("");
-        // a federation policy kind seals in the manifest part; every other lane or part ends in its part
+        let group = e.get("lane").and_then(Value::as_str).unwrap_or("");
+        // a federation policy kind seals in the manifest part; every other lane ends in its part
         let part = if group == "federation_policy" { Some(pgc_ri2_snapshot_format::names::MANIFEST) } else { None };
         let part = part.or_else(|| PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied())
-            .ok_or_else(|| format!("kind {kind} names neither a lane nor a binding part"))?;
+            .ok_or_else(|| format!("kind {kind} names no lane"))?;
         out.insert(kind, part);
     }
     Ok(out)
@@ -151,7 +150,6 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
                         ("kind", s(&kind)),
                         ("code", e.get("code").cloned().unwrap_or(s(""))),
                         ("lane", e.get("lane").cloned().unwrap_or(s(""))),
-                        ("part", e.get("part").cloned().unwrap_or(s(""))),
                         ("contract", contract_of.get(&kind).cloned().unwrap_or(s("pending"))),
                         ("identities", Value::List(ids)),
                     ])));

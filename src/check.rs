@@ -203,7 +203,7 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
     let field = |e: &Value, k: &str| show(e.get(k));
     let kinds: HashSet<String> = entries.iter().map(|e| field(e, "kind")).collect();
     // A binding kind names its part instead of a lane (D41), and the map keeps either.
-    let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, if e.get("lane").is_some() { "lane" } else { "part" }))).collect();
+    let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, "lane"))).collect();
     let registry: HashMap<String, String> = vocab.get("registry").map(Value::list).unwrap_or(&[]).iter().map(|e| (field(e, "kind"), field(e, "contract"))).collect();
     let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior" || l == "domain_binding"));
     let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()) };
