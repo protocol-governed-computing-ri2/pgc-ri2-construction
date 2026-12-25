@@ -793,18 +793,23 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let (code, admitted) = judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det);
     if code == 0 {
         let federation: Vec<&Value> = candidate_files.iter().filter_map(|f| blocks.get(f))
-            .filter(|b| matches!(kind_of(b), "federation_manifest" | "federation_profile")).collect();
+            .filter(|b| matches!(kind_of(b), "federation_manifest" | "federation_profile" | "federation_constitution")).collect();
         let mut broken = federation_members(prop, candidate_files, blocks, dir);
+        if broken.is_empty() {
+            broken.extend(federation_duties(candidate_files, blocks, &base, dir));
+        }
         if let (Some(first), Some(why)) = (federation.first(), federation_version(prop, dir)) {
             broken.push((show(first.at(&["envelope", "identity"])), why));
         }
         if !broken.is_empty() {
             println!("\nthe federation's members, looked up in the store");
             for (manifest, why) in &broken {
-                let why = if ["F1:", "F3:", "F4:", "F5:", "F6:", "F7:", "F8:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
+                let why = if ["F1:", "F3:", "F4:", "F5:", "F6:", "F7:", "F8:", "F9:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
                 println!("  refused {manifest} · {why}");
                 let (row, condition, at) = if why.starts_with("F5:") {
                     (F5_ROW, "manifest_version_out_of_order", "envelope.identity")
+                } else if why.starts_with("F9:") {
+                    (F1_ROW, "federation_member_unresolved", "declaration.duties")
                 } else {
                     (F1_ROW, "federation_member_unresolved", "declaration.members")
                 };
@@ -1023,6 +1028,95 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         for contract in asked_by(index, domain) {
             if !permits.contains(&(domain.clone(), contract.clone())) {
                 found.push(format!("F8: {domain} requests or asks {contract}, and the manifest permits no such request"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// F9: each member a duty names can do its part. The constitution and the manifest are the proposal's
+/// own, or else the ones its baseline holds, so a change to either one judges the pair. For each duty,
+/// the starting member's seal holds the event that starts it, a workflow that hears the event and
+/// requests each bound member's contract, a reply path for the answer owed, a deadline on the waiting
+/// record no later than the duty's time, and the actor who answers for a missing reply. The manifest
+/// permits each request. Each bound member's seal holds the contract, queued, with that reply.
+fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, base: &Index, store: &Path) -> Vec<(String, String)> {
+    let proposed = |kind: &str| -> Vec<Value> { candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == kind).cloned().collect() };
+    let in_force = |kind: &str| -> Vec<Value> {
+        let own = proposed(kind);
+        if own.is_empty() { base.iter().filter(|(_, b)| kind_of(b) == kind).map(|(_, b)| b.clone()).collect() } else { own }
+    };
+    if proposed("federation_constitution").is_empty() && proposed("federation_manifest").is_empty() {
+        return Vec::new();
+    }
+    let manifests = in_force("federation_manifest");
+    let mut found = Vec::new();
+    for c in in_force("federation_constitution") {
+        let id = show(c.at(&["envelope", "identity"]));
+        let mut say = |duty: &str, why: String| found.push((id.clone(), format!("F9: {duty}: {why}")));
+        let Some(manifest) = manifests.iter().find(|m| m.at(&["declaration", "federation"]) == c.at(&["declaration", "federation"])) else {
+            say("every duty", "the federation has no manifest, so no member owes anything".into());
+            continue;
+        };
+        let mut members: HashMap<String, crate::fields::Index> = HashMap::new();
+        for m in manifest.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
+            if let Ok((_, index)) = pgc_ri2_snapshot_format::names::locate(store, &show(m.get("seal"))).map_err(|e| e.to_string()).and_then(|d| crate::seal::load(&d)) {
+                members.insert(show(m.get("domain")), index);
+            }
+        }
+        let permits: Vec<(String, String)> = manifest.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter()
+            .map(|x| (show(x.get("caller")), show(x.get("contract")))).collect();
+        for d in c.at(&["declaration", "duties"]).map(Value::list).unwrap_or(&[]) {
+            let duty = show(d.get("duty"));
+            let (starter, event) = (show(d.at(&["starts", "member"])), show(d.at(&["starts", "event"])));
+            let Some(own) = members.get(&starter) else {
+                say(&duty, format!("it starts at {starter}, which the manifest lists as no member"));
+                continue;
+            };
+            let event = format!("{starter}::DBEV_{}", event.to_uppercase());
+            if own.get(&event).is_none() {
+                say(&duty, format!("it starts on {event}, which the seal of {starter} does not hold"));
+            }
+            let actor = format!("{starter}::DBAC_{}", show(d.get("answers")).to_uppercase());
+            if own.get(&actor).is_none() {
+                say(&duty, format!("{actor} answers for a missing reply, and the seal of {starter} declares no such actor"));
+            }
+            // each start path of the starting member, beside the workflow whose ingress holds it
+            let paths: Vec<(&Value, Value)> = own.iter().filter(|(id, b)| id.starts_with(&format!("{starter}::")) && kind_of(b) == "workflow")
+                .flat_map(|(_, w)| own.get(&show(w.at(&["declaration", "ingress"]))).and_then(|i| i.at(&["declaration", "paths"])).map(Value::list).unwrap_or(&[])
+                    .iter().map(move |p| (w, p.clone())).collect::<Vec<_>>()).collect();
+            let within = d.get("within").and_then(|v| if let Value::Int(n) = v { Some(*n) } else { None }).unwrap_or(0);
+            for b in d.get("binds").map(Value::list).unwrap_or(&[]) {
+                let (member, contract, owes) = (show(b.get("member")), show(b.get("contract")), show(b.get("owes")));
+                let Some(bound) = members.get(&member).filter(|_| member != starter && contract.starts_with(&format!("{member}::"))) else {
+                    say(&duty, format!("it binds {member} through {contract}, and names no other member of the manifest with a service of its own"));
+                    continue;
+                };
+                if !permits.contains(&(starter.clone(), contract.clone())) {
+                    say(&duty, format!("the manifest does not let {starter} ask {contract}"));
+                }
+                let gives = bound.get(&contract).filter(|s| s.at(&["declaration", "delivery"]).map(|v| show(Some(v))).as_deref() == Some("queued"))
+                    .and_then(|s| s.at(&["declaration", "replies"])).map(Value::list).unwrap_or(&[]).iter().any(|r| show(r.get("outcome")) == owes);
+                if !gives {
+                    say(&duty, format!("{member} owes the reply {owes}, and {contract} is no queued service of its seal that gives it"));
+                }
+                // the records the asking workflows wait on: what each request to this member is about
+                let about: Vec<String> = paths.iter().filter(|(_, p)| show(p.at(&["event", "event"])) == event)
+                    .flat_map(|(w, _)| w.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter())
+                    .filter(|r| show(r.get("contract")) == contract).map(|r| show(r.get("about"))).collect();
+                if about.is_empty() {
+                    say(&duty, format!("no workflow of {starter} hears {event} and requests {contract}"));
+                    continue;
+                }
+                if !paths.iter().any(|(_, p)| show(p.at(&["reply", "contract"])) == contract && show(p.at(&["reply", "outcome"])) == owes) {
+                    say(&duty, format!("{starter} takes no reply {owes} of {contract}, so it cannot join the answers"));
+                }
+                let waits = |a: &String| paths.iter().any(|(_, p)| show(p.at(&["deadline", "record"])) == format!("{starter}::DPOT_{}", a.to_uppercase())
+                    && p.at(&["deadline", "after"]).is_some_and(|v| matches!(v, Value::Int(n) if *n > 0 && *n <= within)));
+                if !about.iter().all(waits) {
+                    say(&duty, format!("{starter} sets no deadline within {within} seconds for the answer of {member}"));
+                }
             }
         }
     }

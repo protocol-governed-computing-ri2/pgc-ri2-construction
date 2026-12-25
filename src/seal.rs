@@ -305,6 +305,11 @@ pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<Strin
         Some(bound) => *bound != id,
         None => false,
     };
+    // A seal that took its baseline's name would replace the snapshot it builds on, and break the
+    // chain every later seal reads its leaves through.
+    if index.get(&name) == Some(&a.baseline) {
+        return Err(format!("{name} names the baseline this proposal builds on, {}: a proposal removes an artifact in the lane that holds it (D42)", a.baseline));
+    }
     one_head(a, out, &id)?;
     if !replace && target.exists() {
         names::bind(out, &name, &id)?;
