@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, Holder, listed, names, part_digest, shared, signature, unlisted, Map, Value, FORMAT, PARTS};
 
+use crate::definitions;
 use crate::fields::Index;
 
 /// What construction admitted, ready to seal.
@@ -64,32 +65,31 @@ struct Leaf {
     bytes: Vec<u8>,
 }
 
-/// The part each kind seals in, read from the kind vocabulary: the part its lane names (D41, D152).
+/// The part each kind seals in, read from the kind vocabulary: its track (D41, D152). A federation's
+/// kinds seal in the manifest part. A kind that runs produce seals nowhere, because nobody authors one.
 fn parts_by_kind(a: &Admitted) -> Result<BTreeMap<String, &'static str>, String> {
-    let vocab = a.all.get(&a.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).ok_or("the vocabulary is not admitted")?;
+    let vocab = a.all.get(&a.vocabulary).and_then(|v| v.get("declaration")).ok_or("the vocabulary is not admitted")?;
     let mut out = BTreeMap::new();
-    for e in vocab.list() {
-        let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
-        let group = e.get("lane").and_then(Value::as_str).unwrap_or("");
-        // a federation policy kind seals in the manifest part; every other lane ends in its part
-        let part = if group == "federation_policy" { Some(pgc_ri2_snapshot_format::names::MANIFEST) } else { None };
-        let part = part.or_else(|| PARTS.iter().find(|p| group.ends_with(&format!("_{p}"))).copied())
-            .ok_or_else(|| format!("kind {kind} names no lane"))?;
+    for (kind, e) in definitions::entries(vocab) {
+        let Some(track) = e.str_at(&["track"]) else { continue };
+        let part = if e.str_at(&["road"]) == Some("federation") { pgc_ri2_snapshot_format::names::MANIFEST } else {
+            PARTS.iter().find(|p| **p == track).copied().ok_or_else(|| format!("kind {kind} names no track"))?
+        };
         out.insert(kind, part);
     }
     Ok(out)
 }
 
 /// The kinds that bind a capability to the component that realizes it (D41).
-pub const BINDING_KINDS: [&str; 2] = ["platform_execution_runtime_binding", "domain_execution_runtime_binding"];
+pub const BINDING_KINDS: [&str; 2] = ["platform_realization_binding", "domain_realization_binding"];
 
 fn kind_of(b: &Value) -> String {
     b.at(&["envelope", "kind"]).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 /// The components the package binds in force, each as (leaf name, component digest). Each execution
-/// runtime binding, of the platform or of a domain, names its capability and the component's digest
-/// (D41).
+/// realization binding, of the platform or of a domain, names its capability and the component's digest
+/// (D41). A platform binding may name the runtime itself, and then the snapshot holds no component for it.
 pub fn bound_components(all: &Index) -> Result<BTreeMap<String, String>, String> {
     let superseded: std::collections::BTreeSet<&str> = all.iter()
         .filter_map(|(_, b)| b.at(&["envelope", "governance", "supersedes"]).and_then(Value::as_str)).collect();
@@ -140,22 +140,14 @@ fn projection_leaves(a: &Admitted) -> Result<(Vec<Leaf>, bool), String> {
             }).collect()),
             "kind_index" => {
                 let vocab = a.all.get(&a.vocabulary).and_then(|v| v.get("declaration")).ok_or("the vocabulary is not admitted")?;
-                let contract_of: BTreeMap<String, Value> = vocab.get("registry").map(Value::list).unwrap_or(&[]).iter()
-                    .map(|e| (e.get("kind").and_then(Value::as_str).unwrap_or("").to_string(), e.get("contract").cloned().unwrap_or(s("pending")))).collect();
-                let mut rows: Vec<(String, Value)> = Vec::new();
-                for e in vocab.get("vocabulary").map(Value::list).unwrap_or(&[]) {
-                    let kind = e.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                let defined = definitions::registry(vocab);
+                // a kind that runs produce has no artifact, so the index leaves it out
+                Value::List(definitions::entries(vocab).into_iter().filter(|(_, e)| e.get("track").is_some()).map(|(kind, e)| {
                     let ids: Vec<Value> = by_identity.iter().filter(|(_, (k, _))| *k == kind).map(|(i, _)| s(i)).collect();
-                    rows.push((kind.clone(), map(vec![
-                        ("kind", s(&kind)),
-                        ("code", e.get("code").cloned().unwrap_or(s(""))),
-                        ("lane", e.get("lane").cloned().unwrap_or(s(""))),
-                        ("contract", contract_of.get(&kind).cloned().unwrap_or(s("pending"))),
-                        ("identities", Value::List(ids)),
-                    ])));
-                }
-                rows.sort_by(|x, y| x.0.cmp(&y.0));
-                Value::List(rows.into_iter().map(|r| r.1).collect())
+                    let word = |k: &str| e.get(k).cloned().unwrap_or(s(""));
+                    map(vec![("kind", s(&kind)), ("code", word("code")), ("road", word("road")), ("track", word("track")),
+                        ("definition", s(defined.get(&kind).map(String::as_str).unwrap_or("pending"))), ("identities", Value::List(ids))])
+                }).collect())
             }
             "addresses" => tokenized.as_ref().map(|t| t.0.clone()).ok_or("no tokenized projections")?,
             "execution_plan" => tokenized.as_ref().map(|t| t.1.clone()).ok_or("no tokenized projections")?,
@@ -520,7 +512,7 @@ fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[St
             signature::DISCHARGE => signature::verify(dir, &trusted()?)?,
             "composition_conformance_rules_pass" => {
                 let (_, all) = load(dir)?;
-                let refused = crate::check::composition_holds(claimed, &all);
+                let refused = crate::check::composition_holds(claimed, &all, named_part(dir)?);
                 if !refused.is_empty() {
                     return Err(format!("claimed profile: the composition rules refuse {} findings, first {}", refused.len(), refused[0]));
                 }
@@ -529,6 +521,13 @@ fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[St
         }
     }
     Ok(discharge.and_then(|d| d.get("pending")).map(|x| x.strs()).unwrap_or_default().into_iter().map(String::from).collect())
+}
+
+/// The rank of the part a sealed snapshot's name ends in.
+fn named_part(dir: &Path) -> Result<usize, String> {
+    let root = pgc_ri2_snapshot_format::from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+    let part = root.str_at(&["name"]).and_then(|n| n.rsplit(':').next()).unwrap_or("");
+    Ok(PARTS.iter().position(|p| *p == part).unwrap_or(definitions::WHOLE).min(definitions::WHOLE))
 }
 
 /// Read an accepted snapshot back: its claimed profile and every artifact it holds, by identity.

@@ -1,6 +1,6 @@
-//! The field language: how a kind contract says what each field may hold (`PPKC_KIND_CONTRACT`).
+//! The field language: how a kind definition says what each field may hold (`PPKD_KIND_DEFINITION`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::value::{repr, show, Map, Value};
 
@@ -13,6 +13,10 @@ pub struct Run<'a> {
     pub kinds: &'a HashSet<String>,
     /// The declaration being checked, for `listed_in`.
     pub root: Value,
+    /// The namespace of the artifact being checked, for `crosses`.
+    pub own: String,
+    /// What each value type needs beside `holds`, from the definition language.
+    pub needs: HashMap<String, Vec<String>>,
 }
 
 /// Admitted artifacts by identity, in admission order.
@@ -59,10 +63,12 @@ pub fn is_identity(s: &str) -> bool {
     }
 }
 
+/// A requirement of the standard, such as `ID-14`, or a rule of the model, such as
+/// `one_owner_per_transition`.
 fn is_requirement(s: &str) -> bool {
     let (letters, rest) = match s.split_once('-') {
         Some(p) => p,
-        None => return false,
+        None => return s.contains('_') && s.split('_').all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase())),
     };
     if !(2..=3).contains(&letters.len()) || !letters.chars().all(|c| c.is_ascii_uppercase()) {
         return false;
@@ -120,6 +126,35 @@ fn positions(defs: &Map, path: &str, found: &mut Vec<Finding>) {
     }
 }
 
+/// Each definition names a value type of the language, and gives everything that type needs. So every
+/// reference says which kind it points at and how many sources may reach one target.
+fn complete(defs: &Map, path: &str, run: &Run, found: &mut Vec<Finding>) {
+    let mut keys: Vec<&str> = defs.keys().collect();
+    keys.sort();
+    for k in keys {
+        let Some(d) = defs.get(k) else { continue };
+        let at = format!("{path}.{k}");
+        for sub in std::iter::once(d).chain(d.get("options").map(Value::list).unwrap_or(&[]).iter().filter(|o| o.as_map().is_some())) {
+            let mut held = vec![sub.get("holds")];
+            if sub.str_at(&["holds"]) == Some("list") {
+                held.push(sub.get("of"));
+            }
+            for h in held {
+                let Some(needs) = h.and_then(Value::as_str).and_then(|h| run.needs.get(h)) else {
+                    push(found, "misfit", &at, format!("the definition uses an unknown holds {}", h.map(repr).unwrap_or_else(|| "None".into())));
+                    continue;
+                };
+                for n in needs.iter().filter(|n| sub.get(n).is_none()) {
+                    push(found, "misfit", &at, format!("a {} needs {n}, and the definition leaves it out", show(h)));
+                }
+            }
+            if let Some(Value::Map(f)) = sub.get("fields") {
+                complete(f, &format!("{at}.fields"), run, found);
+            }
+        }
+    }
+}
+
 fn push(found: &mut Vec<Finding>, kind: &str, path: &str, detail: String) {
     found.push((kind.into(), path.into(), detail));
 }
@@ -134,7 +169,7 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
         "identity" => value.as_str().is_some_and(is_identity),
         "kind" => value.as_str().is_some_and(|s| run.kinds.contains(s)),
         "digest" => value.as_str().is_some_and(is_digest),
-        "standard_requirement_id" => value.as_str().is_some_and(is_requirement),
+        "requirement_id" => value.as_str().is_some_and(is_requirement),
         "reference" => {
             let ok = value.as_str().is_some_and(is_identity);
             if let (true, Some(id)) = (ok, value.as_str()) {
@@ -143,7 +178,10 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
                     Some(v) => vec![show(Some(v))],
                     None => vec!["any".into()],
                 };
+                let ns = id.split("::").next().unwrap_or("");
                 match run.artifacts.get(id) {
+                    // another member holds it, and the manifest resolves it
+                    None if truthy(d.get("crosses")) && ns != run.own && ns != "platform" => {}
                     None if run.candidates.contains(id) => {
                         push(found, "unresolved", path, format!("{id} was refused, so the index leaves it out"))
                     }
@@ -208,6 +246,7 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
             let ok = value.as_map().is_some_and(|m| m.0.iter().all(|(_, x)| x.as_map().is_some_and(|xm| xm.contains("holds"))));
             if ok && matches!(d.get("positioned"), Some(Value::Bool(true))) {
                 positions(value.map(), path, found);
+                complete(value.map(), path, run, found);
             }
             ok
         }

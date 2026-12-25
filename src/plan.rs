@@ -1,5 +1,5 @@
 //! The tokenized snapshot (D21): the `addresses` and `execution_plan` projections, as
-//! `platform::PPPJ_ADDRESSES` and `platform::PPPJ_EXECUTION_PLAN` define them.
+//! `platform::PPDV_ADDRESSES` and `platform::PPDV_EXECUTION_PLAN` define them.
 //!
 //! Each admitted identity that nothing supersedes gets an address from 1, in sorted order. Each word
 //! the plan uses gets an address from `WORDS`, in sorted order. The plan writes every name as its
@@ -73,7 +73,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         }
     };
     let mut operations = Vec::new();
-    for (ingress_id, ingress) in of_kind("transport_ingress") {
+    for (ingress_id, ingress) in of_kind("ingress") {
         // the command path holds the public name (T1); an ingress with no command path answers no
         // operation, since only an event starts its runs
         let Some(command) = decl(ingress, &["paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command")) else { continue };
@@ -81,11 +81,11 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let ns = ingress_id.split("::").next().unwrap_or("");
         let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
             .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
-        let workflow = one("workflow", &["ingress"], ingress_id)?;
+        let workflow = one("atomic_workflow", &["ingress"], ingress_id)?;
         let egress = workflow.map(|(_, w)| text(w, &["egress"])).filter(|e| live.contains_key(&e.to_string()));
-        // the workflow's security binding holds every grant that lets it start; before the binding
+        // the workflow's grant set holds every grant that lets it start; before the binding
         // seals the plan names none, and execution starts no run (T3)
-        let security = match workflow { Some((w, _)) => one("domain_security_binding", &["workflow"], w)?, None => None };
+        let security = match workflow { Some((w, _)) => one("grant_set", &["workflow"], w)?, None => None };
         operations.push(map(vec![
             ("operation", n.word(public)),
             ("ingress", n.id(ingress_id)?),
@@ -96,7 +96,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         ]));
     }
     let mut workflows = Vec::new();
-    for (workflow_id, workflow) in of_kind("workflow") {
+    for (workflow_id, workflow) in of_kind("atomic_workflow") {
         let operation = text(workflow, &["intent", "operation"]).to_string();
         let ns = workflow_id.split("::").next().unwrap_or("");
         // the intent's inputs in sorted order, as its canonical leaf holds them, so a plan derived
@@ -106,7 +106,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            // a step names a capability contract, or a state workflow (design 3b, D104), and its own
+            // a step names a component contract, or a state operation (design 3b, D104), and its own
             // identity, a word, which is its address: `next` routes to it and an input names it (S6)
             let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
@@ -137,7 +137,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 continue;
             }
             let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
-            let checks = decl(contract, &["blocks"]).map(Value::strs).unwrap_or_default().contains(&"check");
+            let checks = text(contract, &["form"]) == "check";
             let handler = if state_id.is_some() {
                 let record_type = step.str_at(&["record_type"]).unwrap_or("");
                 let guard: Vec<Value> = step.get("guard").map(Value::list).unwrap_or(&[]).iter().map(|g| -> Result<Value, String> {
@@ -171,7 +171,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 }
                 map(vec![("check", Value::List(rules))])
             } else {
-                let realizing: Vec<_> = ["domain_capability_transform", "domain_capability_side_effect"].iter()
+                let realizing: Vec<_> = ["transform", "side_effect"].iter()
                     .flat_map(|k| of_kind(k)).filter(|(_, b)| text(b, &["realizes"]) == contract_id).collect();
                 if realizing.len() > 1 {
                     return Err(format!("{} components realize {contract_id}; the execution plan needs one", realizing.len()));
@@ -179,7 +179,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 match realizing.first() {
                     None => map(vec![("component", Value::Int(0))]),
                     Some((component_id, component)) => {
-                        let binding = one("domain_execution_runtime_binding", &["capability"], component_id)?;
+                        let binding = one("domain_realization_binding", &["capability"], component_id)?;
                         let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
                         // the fuel each run of the component earns (B1); a step without its binding yet earns none
                         let cost = |k: &str| binding.and_then(|(_, b)| decl(b, &[k]).cloned()).unwrap_or(Value::Int(0));
@@ -191,18 +191,14 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                             ("per_record", cost("per_record")),
                             ("per_byte", cost("per_byte")),
                         ];
-                        if kind(component) == "domain_capability_side_effect" {
-                            let imports = decl(component, &["imports"]).map(Value::strs).unwrap_or_default();
-                            let [import] = imports.as_slice() else {
-                                return Err(format!("{component_id} imports {} host functions; the execution plan links one", imports.len()));
+                        if kind(component) == "side_effect" {
+                            let uses = decl(component, &["uses"]).map(Value::strs).unwrap_or_default();
+                            let [door] = uses.as_slice() else {
+                                return Err(format!("{component_id} uses {} doors; the execution plan links one", uses.len()));
                             };
-                            let serving: Vec<_> = of_kind("platform_capability_side_effect").into_iter().filter(|(_, b)| text(b, &["serves"]) == *import).collect();
-                            let [(pbcs, _)] = serving.as_slice() else {
-                                return Err(format!("{component_id} imports {import}, and {} platform capabilities serve it; the execution plan needs one", serving.len()));
-                            };
-                            let platform_binding = one("platform_execution_runtime_binding", &["capability"], pbcs)?
-                                .ok_or_else(|| format!("{pbcs} serves {import}, and no platform execution runtime binding names its component"))?;
-                            h.push(("effect", map(vec![("capability", n.id(pbcs)?), ("module", s(text(platform_binding.1, &["component", "digest"])))])));
+                            let platform_binding = one("platform_realization_binding", &["capability"], door)?
+                                .ok_or_else(|| format!("{component_id} uses {door}, and no platform realization binding names its component"))?;
+                            h.push(("effect", map(vec![("capability", n.id(door)?), ("module", s(text(platform_binding.1, &["component", "digest"])))])));
                             h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
                         }
                         map(h)

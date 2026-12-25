@@ -2,13 +2,14 @@
 //! The rules live in the artifacts. This code finds each condition, and the constitution row whose
 //! `refuses_when` names it is the rule that refuses. A row shows as `<constitution>#<requirement>`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::fields::{fits_mapping, is_identity, Finding, Index, Run};
 use crate::conditions;
+use crate::definitions;
 use crate::record::Determination;
 use crate::value::{repr, repr_str, show, Map, Value};
 use crate::yaml;
@@ -19,6 +20,8 @@ const ENTRY_FIELDS: [&str; 3] = ["identity", "file", "sha256"];
 const POLICY_LANES: [&str; 2] = ["platform_policy", "domain_policy"];
 
 type Findings = HashMap<PathBuf, Vec<Finding>>;
+/// Findings on artifacts the proposal builds on, which have no file in it, by identity.
+type Beyond = BTreeMap<String, Vec<Finding>>;
 
 fn f3(c: &str, p: &str, d: impl Into<String>) -> Finding {
     (c.into(), p.into(), d.into())
@@ -171,6 +174,9 @@ pub struct Anchors {
     /// Each artifact the proposal removes, with the kind its baseline gave it, so sealing can name the
     /// part a removal changes (D41).
     pub removed: Vec<(String, String)>,
+    /// The rank of the last track being judged (`definitions::rank`). A rule that joins two tracks, and
+    /// a count of relations, waits until the later track arrives.
+    pub judged: usize,
 }
 
 /// A condition that cannot be evaluated stops construction: an error never passes a rule.
@@ -180,17 +186,44 @@ fn fault(e: String) -> ! {
 }
 
 /// Apply the conditions the admitted constitutions define for `over`, and add each finding to every
-/// file whose block carries the blamed identity.
-fn apply_conditions(over: &str, admitted: &Index, files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, a: &Anchors, result: &mut Findings) {
+/// file whose block carries the blamed identity. A finding on an artifact the proposal builds on has no
+/// file here, and comes back by identity.
+fn apply_conditions(over: &str, admitted: &Index, files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, a: &Anchors, result: &mut Findings) -> Beyond {
     let rules = conditions::conditions_in(admitted, over).unwrap_or_else(|e| fault(e));
-    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref());
+    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref(), a.judged);
     let subjects: Vec<&Value> = admitted.iter().map(|(_, b)| b).collect();
-    for (who, (c, p, d)) in conditions::apply(&rules, &subjects, &ctx).unwrap_or_else(|e| fault(e)) {
-        for f in files {
-            if ident(blocks.get(f)) == Some(who.as_str()) {
-                add(result, f, &c, &p, d.clone());
-            }
+    let mut beyond = Beyond::new();
+    for (who, finding) in conditions::apply(&rules, &subjects, &ctx).unwrap_or_else(|e| fault(e)) {
+        attribute(who, finding, files, blocks, result, &mut beyond);
+    }
+    beyond
+}
+
+/// Add a finding to each file whose block carries the blamed identity, or keep it by that identity.
+fn attribute(who: String, finding: Finding, files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, result: &mut Findings, beyond: &mut Beyond) {
+    let of: Vec<&PathBuf> = files.iter().filter(|f| ident(blocks.get(*f)) == Some(who.as_str())).collect();
+    for f in &of {
+        result.entry(f.to_path_buf()).or_default().push(finding.clone());
+    }
+    if of.is_empty() {
+        beyond.entry(who).or_default().push(finding);
+    }
+}
+
+/// Each artifact that the wrong number of others reach, and each aggregate with the wrong number of
+/// members (`relation_count_wrong`). The counts judge the composition as proposed, so a candidate
+/// refused for a reason of its own still counts, and costs no other artifact a finding.
+fn counted(admitted: &Index, files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, a: &Anchors, result: &mut Findings, beyond: &mut Beyond) {
+    let Some(vocab) = admitted.get(&a.vocabulary).and_then(|v| v.get("declaration")) else { return };
+    let loose = definitions::loose_members(vocab, admitted).into_iter().map(|d| (a.vocabulary.clone(), d));
+    let mut whole = admitted.clone();
+    for b in &a.proposed {
+        if let Some(i) = ident(Some(b)).filter(|i| !admitted.contains(i)) {
+            whole.insert(i.to_string(), b.clone());
         }
+    }
+    for (who, detail) in loose.chain(definitions::miscounts(&whole, vocab, a.judged)) {
+        attribute(who, f3("relation_count_wrong", "envelope.identity", detail), files, blocks, result, beyond);
     }
 }
 
@@ -199,17 +232,19 @@ fn apply_conditions(over: &str, admitted: &Index, files: &[PathBuf], blocks: &Ha
 fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSet<String>, policy_allowed: bool, a: &Anchors) -> Option<Findings> {
     let vocab = admitted.get(&a.vocabulary)?.get("declaration")?.clone();
     let machine_block = admitted.get(&a.machine_block)?.at(&["declaration", "defines", "machine_block"])?.clone();
-    let entries = vocab.get("vocabulary").map(Value::list).unwrap_or(&[]);
-    let field = |e: &Value, k: &str| show(e.get(k));
-    let kinds: HashSet<String> = entries.iter().map(|e| field(e, "kind")).collect();
-    // A binding kind names its part instead of a lane (D41), and the map keeps either.
-    let lane_of: HashMap<String, String> = entries.iter().map(|e| (field(e, "kind"), field(e, "lane"))).collect();
-    let registry: HashMap<String, String> = vocab.get("registry").map(Value::list).unwrap_or(&[]).iter().map(|e| (field(e, "kind"), field(e, "contract"))).collect();
+    let entry_of = definitions::entries(&vocab);
+    let kinds: HashSet<String> = entry_of.keys().cloned().collect();
+    let lane_of: HashMap<String, String> = entry_of.iter().map(|(k, e)| (k.clone(), definitions::lane(e))).collect();
+    let registry = definitions::registry(&vocab);
+    let language = definitions::language_of(&vocab, admitted);
+    let trust = language.get("trust_decision").cloned().unwrap_or(Value::Map(Map::default()));
+    let needs: HashMap<String, Vec<String>> = language.get("field_language").map(Value::list).unwrap_or(&[]).iter()
+        .map(|e| (show(e.get("holds")), e.get("needs").map(Value::strs).unwrap_or_default().into_iter().map(String::from).collect())).collect();
     let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior" || l == "domain_binding"));
-    let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()) };
+    let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()), own: String::new(), needs };
     let mut refusals = Findings::new();
     let block_rules = conditions::conditions_in(admitted, "block").unwrap_or_else(|e| fault(e));
-    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref());
+    let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref(), a.judged);
     for (f, b) in group {
         let mut rs: Vec<Finding> = Vec::new();
         let mut found: Vec<Finding> = Vec::new();
@@ -230,24 +265,26 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
         for (_, finding) in conditions::apply(&block_rules, &[b], &ctx).unwrap_or_else(|e| fault(e)) {
             rs.push(finding);
         }
-        let contract_id = registry.get(&kind).cloned().unwrap_or_else(|| "unlisted".into());
-        if kinds.contains(&kind) && !admitted.contains(&contract_id) {
-            found.push(f3("kind", "block.envelope.kind", format!("{kind} has no admitted contract ({contract_id})")));
-        } else if kinds.contains(&kind) && b.get("declaration").is_some() {
-            let contract = admitted.get(&contract_id).and_then(|c| c.get("declaration")).cloned().unwrap_or(Value::Map(Map::default()));
-            let trace: Vec<&str> = contract.get("trace_fields").map(|t| t.strs()).unwrap_or_default();
-            let traced: Vec<String> = trace.iter().map(|t| format!("declaration.{t}")).collect();
-            let mut sub = Vec::new();
-            run.root = b.get("declaration").unwrap().clone();
-            fits_mapping(b.get("declaration").unwrap(), contract.get("fields").map(Value::map).unwrap_or(&Map::default()), "declaration", &run, &mut sub);
-            found.extend(sub.into_iter().filter(|x| !(x.0 == "unresolved" && traced.iter().any(|t| x.1.starts_with(t.as_str())))));
+        let definition_id = registry.get(&kind).cloned().unwrap_or_else(|| "unlisted".into());
+        if let Some(entry) = entry_of.get(&kind) {
+            if entry.get("level") == Some(&Value::Int(0)) {
+                found.push(f3("kind", "block.envelope.kind", format!("a run produces a {kind}, and nobody authors one")));
+            } else if !admitted.contains(&definition_id) {
+                found.push(f3("kind", "block.envelope.kind", format!("{kind} has no admitted definition ({definition_id})")));
+            } else if let Some(declared) = b.get("declaration") {
+                let definition = admitted.get(&definition_id).and_then(|c| c.get("declaration")).cloned().unwrap_or(Value::Map(Map::default()));
+                let trace: Vec<&str> = definition.get("trace_fields").map(|t| t.strs()).unwrap_or_default();
+                let traced: Vec<String> = trace.iter().map(|t| format!("declaration.{t}")).collect();
+                let mut sub = Vec::new();
+                run.root = declared.clone();
+                run.own = ident(Some(b)).unwrap_or("").split("::").next().unwrap_or("").to_string();
+                let fields = definitions::shaped(definition.get("fields").map(Value::map).unwrap_or(&Map::default()), entry.str_at(&["road"]).unwrap_or(""), &trust);
+                fits_mapping(declared, &fields, "declaration", &run, &mut sub);
+                found.extend(sub.into_iter().filter(|x| !(x.0 == "unresolved" && traced.iter().any(|t| x.1.starts_with(t.as_str())))));
+            }
         }
-        // A transform's `calls` points only at transforms, so a misfit there is a transform that
-        // reaches an effect (CP-7).
-        let pure = kind == "platform_capability_transform";
         for (k, path, detail) in found {
-            let c = if pure && k == "misfit" && path.starts_with("declaration.calls[") { "transform_reaches_an_effecting_capability" } else { condition(&k, &path) };
-            rs.push((c.into(), path, detail));
+            rs.push((condition(&k, &path).into(), path, detail));
         }
         refusals.insert(f.clone(), rs);
     }
@@ -261,7 +298,8 @@ pub enum Settled {
 
 /// Check one group of files against an index that starts from `base`. Construction's index holds
 /// admitted artifacts only, so refusing one artifact can refuse the artifacts that refer to it.
-/// Check again until a round refuses nothing new.
+/// Check again until a round refuses nothing new. An artifact refused in one round stays refused, for
+/// the reasons that round found: two artifacts that rule each other out keep both findings.
 fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, base: &Index, policy_allowed: bool, a: &Anchors, against_baseline: bool) -> Settled {
     let mut owners: Vec<(String, Vec<PathBuf>)> = Vec::new();
     for f in files {
@@ -301,9 +339,10 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
         }
     }
     let mut first: Option<Findings> = None;
-    let mut last = Findings::new();
+    let mut found = Findings::new();
     loop {
-        let Some(late) = check_round(&group, &admitted, &known, policy_allowed, a) else {
+        let standing: Vec<(PathBuf, Value)> = group.iter().filter(|(f, _)| !found.contains_key(f)).cloned().collect();
+        let Some(late) = check_round(&standing, &admitted, &known, policy_allowed, a) else {
             // Name the row behind each reason, from the constitutions admitted so far (EN-12).
             let by = rows_by_condition(&admitted);
             let named = |c: &str| by.get(c).cloned().unwrap_or_else(|| "GAP: no admitted row".into());
@@ -311,9 +350,9 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             for anchor in [&a.machine_block, &a.vocabulary] {
                 match file_of.iter().find(|(i, _)| i == anchor) {
                     Some((_, f)) => {
-                        let mut found: Vec<&Finding> = early.get(f).into_iter().flatten().chain(last.get(f).into_iter().flatten()).collect();
-                        found.sort();
-                        for (c, p, d) in found {
+                        let mut why: Vec<&Finding> = early.get(f).into_iter().flatten().chain(found.get(f).into_iter().flatten()).collect();
+                        why.sort();
+                        for (c, p, d) in why {
                             reasons.push(format!("{anchor} · {} · {c} {p}: {d}", named(c)));
                         }
                     }
@@ -324,9 +363,9 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
             reasons.push("The first round found these refusals, before they spread:".into());
             for f in files {
                 let firsts = first.as_ref().and_then(|x| x.get(f));
-                let mut found: Vec<&Finding> = early.get(f).into_iter().flatten().chain(firsts.into_iter().flatten()).collect();
-                found.sort();
-                for (c, p, d) in found {
+                let mut why: Vec<&Finding> = early.get(f).into_iter().flatten().chain(firsts.into_iter().flatten()).collect();
+                why.sort();
+                for (c, p, d) in why {
                     reasons.push(format!("  {} · {} · {c} {p}: {d}", name(f), named(c)));
                 }
             }
@@ -335,11 +374,11 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
         if first.is_none() {
             first = Some(late.clone());
         }
-        last = late.clone();
+        found.extend(late.into_iter().filter(|(_, rs)| !rs.is_empty()));
         let mut still = base.clone();
         for (i, b) in admitted.iter() {
             if let Some((_, f)) = file_of.iter().find(|(x, _)| x == i) {
-                if late.get(f).is_none_or(Vec::is_empty) && early.get(f).is_none_or(Vec::is_empty) {
+                if !found.contains_key(f) && early.get(f).is_none_or(Vec::is_empty) {
                     still.insert(i.clone(), b.clone());
                 }
             }
@@ -351,7 +390,7 @@ fn settle(files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findi
     }
     let result = files.iter().map(|f| {
         let mut all = early.get(f).cloned().unwrap_or_default();
-        all.extend(last.get(f).cloned().unwrap_or_default());
+        all.extend(found.get(f).cloned().unwrap_or_default());
         (f.clone(), all)
     }).collect();
     Settled::Admitted(admitted, result)
@@ -444,7 +483,37 @@ fn find_anchors(profile: &str, policy_files: &[PathBuf], blocks: &HashMap<PathBu
             early.entry(f.clone()).or_default().push(f3("vocabulary_not_named_by_profile", "block.envelope.identity", format!("the profile names {vocabulary}, not {}", show(b.at(&["envelope", "identity"])))));
         }
     }
-    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new() })
+    // a genesis holds every track, so construction judges it whole
+    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE })
+}
+
+/// Print the findings on artifacts the proposal builds on, by identity, and count those artifacts.
+fn report_beyond(beyond: &Beyond, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, det: &mut Determination) -> usize {
+    if !beyond.is_empty() {
+        println!("\nthe composition, beyond the candidates");
+    }
+    for (who, found) in beyond {
+        println!("  refused {who}");
+        let mut found = found.clone();
+        found.sort();
+        for f in &found {
+            tell(who, f, refused_by, gaps, det);
+        }
+    }
+    beyond.len()
+}
+
+/// Print one finding under the rows that refuse it, and record it for each of them.
+fn tell(who: &str, (c, p, d): &Finding, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, det: &mut Determination) {
+    let inv = refused_by.get(c);
+    if inv.is_none() && !gaps.contains(c) {
+        gaps.push(c.clone());
+    }
+    for i in inv.map(|ids| rules_in_text(ids)).unwrap_or_default() {
+        det.violations.push((i, crate::record::violation(who, c, p)));
+    }
+    println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted row".into()));
+    println!("              {p}: {d}");
 }
 
 fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &HashMap<String, String>, gaps: &mut Vec<String>, blocks: &HashMap<PathBuf, Value>, det: &mut Determination) -> usize {
@@ -455,19 +524,9 @@ fn report(title: &str, files: &[PathBuf], refusals: &Findings, refused_by: &Hash
         rs.sort();
         println!("{}{}", if rs.is_empty() { "  ok      " } else { "  refused " }, name(f));
         refused += usize::from(!rs.is_empty());
-        for (c, p, d) in rs {
-            let inv = refused_by.get(&c);
-            if inv.is_none() && !gaps.contains(&c) {
-                gaps.push(c.clone());
-            }
-            if let Some(ids) = inv {
-                let who = ident(blocks.get(f)).map(String::from).unwrap_or_else(|| name(f));
-                for i in rules_in_text(ids) {
-                    det.violations.push((i, crate::record::violation(&who, &c, &p)));
-                }
-            }
-            println!("            {} · {c}", inv.cloned().unwrap_or_else(|| "GAP: no admitted row".into()));
-            println!("              {p}: {d}");
+        let who = ident(blocks.get(f)).map(String::from).unwrap_or_else(|| name(f));
+        for r in &rs {
+            tell(&who, r, refused_by, gaps, det);
         }
     }
     refused
@@ -623,15 +682,16 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
     if against {
         baseline_checks(candidate_files, blocks, closure, &index, &mut result);
     }
-    whole_rules(anchors, &index, candidate_files, blocks, &mut result);
+    let beyond = whole_rules(anchors, &index, candidate_files, blocks, &mut result);
     let mut refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
+    refused += report_beyond(&beyond, by_cond, &mut gaps, det);
     // A proposal that amends the baseline changes the package. Construction judges the whole
     // resulting package again, under the policy it now holds, and refuses the proposal when any
     // artifact no longer holds.
     let removed: Vec<String> = prop.get("removes").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from).collect();
     let amends = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).filter(|i| closure.contains(i)).count() + removed.len();
     if against && refused == 0 && amends > 0 {
-        let broken = composition_holds(profile, &index);
+        let broken = composition_holds(profile, &index, anchors.judged);
         println!("\nthe whole package, judged again after {amends} amendment(s)");
         if broken.is_empty() {
             println!("  ok      {} artifacts", index.len());
@@ -699,17 +759,22 @@ fn systems_held(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, c
     out
 }
 
-/// The rules that read the whole admitted set, beyond one artifact at a time.
-fn whole_rules(anchors: &Anchors, index: &Index, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, result: &mut Findings) {
-    apply_conditions("candidates", index, candidate_files, blocks, anchors, result);
+/// The rules that read the whole admitted set, beyond one artifact at a time, and the counts of its
+/// relations. The findings on artifacts the proposal builds on come back by identity.
+fn whole_rules(anchors: &Anchors, index: &Index, candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, result: &mut Findings) -> Beyond {
+    let mut beyond = apply_conditions("candidates", index, candidate_files, blocks, anchors, result);
+    counted(index, candidate_files, blocks, anchors, result, &mut beyond);
+    beyond
 }
 
 /// Run the composition rules again over a sealed snapshot's artifacts, with the snapshot's own policy
-/// as the closure (the genesis discharge `composition_conformance_rules_pass`). Return each refusal.
-pub fn composition_holds(claimed: &str, all: &Index) -> Vec<String> {
+/// as the closure (the genesis discharge `composition_conformance_rules_pass`). `named` is the rank of
+/// the part the snapshot's name gives. Return each refusal.
+pub fn composition_holds(claimed: &str, all: &Index, named: usize) -> Vec<String> {
     let Some(mut anchors) = anchors_in(claimed, all) else {
         return vec![format!("{claimed} names no kind vocabulary, or the snapshot holds no single machine-block definition")];
     };
+    anchors.judged = last_track(all, &anchors.vocabulary, named);
     let files: Vec<PathBuf> = all.order.iter().map(PathBuf::from).collect();
     let blocks: HashMap<PathBuf, Value> = all.iter().map(|(i, b)| (PathBuf::from(i), b.clone())).collect();
     let group: Vec<(PathBuf, Value)> = files.iter().map(|f| (f.clone(), blocks[f].clone())).collect();
@@ -718,21 +783,45 @@ pub fn composition_holds(claimed: &str, all: &Index) -> Vec<String> {
         return vec!["the vocabulary or the machine-block definition is missing".into()];
     };
     // The candidates are the artifacts outside the policy lanes, as at construction.
-    let lane_of: HashMap<String, String> = all.get(&anchors.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).map(Value::list).unwrap_or(&[])
-        .iter().map(|e| (show(e.get("kind")), show(e.get("lane")))).collect();
+    let lane_of = lanes_in(all, &anchors.vocabulary);
     let (policy, candidates): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned()
         .partition(|f| lane_of.get(kind_of(&blocks[f])).is_some_and(|l| POLICY_LANES.contains(&l.as_str())));
     anchors.proposed = candidates.iter().map(|f| blocks[f].clone()).collect();
     closure_rules(&anchors, &policy, &blocks, all, &mut result);
-    whole_rules(&anchors, all, &candidates, &blocks, &mut result);
+    // every artifact is in front of the rules here, so each finding keeps its identity
+    let beyond = whole_rules(&anchors, all, &candidates, &blocks, &mut result);
     let by = rows_by_condition(all);
     let mut out = Vec::new();
+    let mut say = |who: &str, (c, p, d): &Finding| out.push(format!("{who} · {} · {c} {p}: {d}", by.get(c).map(String::as_str).unwrap_or("GAP: no admitted row")));
     for f in &files {
-        for (c, p, d) in result.get(f).into_iter().flatten() {
-            out.push(format!("{} · {} · {c} {p}: {d}", f.display(), by.get(c).map(String::as_str).unwrap_or("GAP: no admitted row")));
-        }
+        result.get(f).into_iter().flatten().for_each(|r| say(&f.display().to_string(), r));
+    }
+    for (who, found) in &beyond {
+        found.iter().for_each(|r| say(who, r));
     }
     out
+}
+
+/// Each kind's road and track in one word, from the vocabulary among admitted artifacts.
+fn lanes_in(all: &Index, vocabulary: &str) -> HashMap<String, String> {
+    all.get(vocabulary).and_then(|v| v.get("declaration")).map(definitions::entries).unwrap_or_default().iter().map(|(k, e)| (k.clone(), definitions::lane(e))).collect()
+}
+
+/// The rank of a kind's track, for the kinds people author. A federation's kinds join sealed releases,
+/// so they are judged whole.
+fn rank_of(entries: &std::collections::BTreeMap<String, Value>, kind: &str) -> Option<usize> {
+    let e = entries.get(kind).filter(|e| e.get("track").is_some())?;
+    Some(if e.str_at(&["road"]) == Some("federation") { definitions::WHOLE } else { definitions::rank(Some(e)).min(definitions::WHOLE) })
+}
+
+/// The rank of the last track that the systems of a composition hold, and at least `named`, the rank of
+/// the part its seal is named by. A later release seals its policy alone first, and takes the earlier
+/// release's behavior out, so its policy is judged before its behavior arrives. The platform counts
+/// only while no other system stands on it.
+fn last_track(all: &Index, vocabulary: &str, named: usize) -> usize {
+    let entries = all.get(vocabulary).and_then(|v| v.get("declaration")).map(definitions::entries).unwrap_or_default();
+    let held = |platform: bool| all.iter().filter(|(i, _)| i.starts_with("platform::") == platform).filter_map(|(_, b)| rank_of(&entries, kind_of(b))).max();
+    held(false).or_else(|| held(true)).unwrap_or(definitions::WHOLE).max(named)
 }
 
 /// The closure of a proposal against a baseline is the baseline itself: the governance in force
@@ -784,6 +873,16 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     };
     anchors.proposed = candidate_files.iter().filter_map(|f| blocks.get(f).cloned()).collect();
     anchors.proposer = Some(show(prop.get("proposed_by")));
+    let mut after = base.clone();
+    for b in &anchors.proposed {
+        if let Some(i) = ident(Some(b)) {
+            after.insert(i.to_string(), b.clone());
+        }
+    }
+    // the seal takes its name from the first part the change touches (D42)
+    let entries = base.get(&anchors.vocabulary).and_then(|v| v.get("declaration")).map(definitions::entries).unwrap_or_default();
+    let named = anchors.proposed.iter().map(kind_of).chain(removed_kinds.iter().map(|(_, k)| k.as_str())).filter_map(|k| rank_of(&entries, k)).min();
+    anchors.judged = last_track(&after, &anchors.vocabulary, named.unwrap_or(definitions::WHOLE));
     anchors.removed = removed_kinds;
     (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
@@ -793,7 +892,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let (code, admitted) = judge(prop, profile, candidate_files, blocks, early, &base, &anchors, &by_cond, base.len(), gaps, det);
     if code == 0 {
         let federation: Vec<&Value> = candidate_files.iter().filter_map(|f| blocks.get(f))
-            .filter(|b| matches!(kind_of(b), "federation_manifest" | "federation_profile" | "federation_constitution")).collect();
+            .filter(|b| matches!(kind_of(b), "manifest" | "federation_profile" | "federation_constitution")).collect();
         let mut broken = federation_members(prop, candidate_files, blocks, dir);
         if broken.is_empty() {
             broken.extend(federation_duties(candidate_files, blocks, &base, dir));
@@ -806,18 +905,24 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
             for (manifest, why) in &broken {
                 let why = if ["F1:", "F3:", "F4:", "F5:", "F6:", "F7:", "F8:", "F9:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
                 println!("  refused {manifest} · {why}");
-                let (row, condition, at) = if why.starts_with("F5:") {
-                    (F5_ROW, "manifest_version_out_of_order", "envelope.identity")
-                } else if why.starts_with("F9:") {
-                    (F1_ROW, "federation_member_unresolved", "declaration.duties")
-                } else {
-                    (F1_ROW, "federation_member_unresolved", "declaration.members")
+                // each law has its rule, and the rows that name the rule refuse
+                let (condition, at) = match &why[..2] {
+                    "F3" | "F4" => ("permitted_crossing", "declaration.subscriptions"),
+                    "F5" => ("pinned_members", "envelope.identity"),
+                    "F6" => ("accepted_membership", "declaration.members"),
+                    "F7" | "F8" => ("permitted_crossing", "declaration.requests"),
+                    "F9" => ("duty_discharged", "declaration.duties"),
+                    _ => ("pinned_members", "declaration.members"),
                 };
-                det.violations.push((row.to_string(), crate::record::violation(manifest, condition, at)));
+                let rows = by_cond.get(condition).cloned().unwrap_or_else(|| "GAP: no admitted row".into());
+                println!("            {rows} · {condition}");
+                for row in rules_in_text(&rows) {
+                    det.violations.push((row, crate::record::violation(manifest, condition, at)));
+                }
             }
             return (1, None);
         }
-        for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "federation_manifest") {
+        for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "manifest") {
             let authorities = federation_authorities(b, dir);
             let what = if authorities.len() > 1 { "a federation" } else { "a composition" };
             println!("\n{} composes its members under {} authorities, so it is {what}: {}", show(b.at(&["envelope", "identity"])), authorities.len(),
@@ -826,13 +931,6 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     }
     (code, admitted.map(|a| crate::seal::Admitted { baseline_name, ..a }))
 }
-
-/// The row a refused federation member falls under: a reference must resolve before anything that
-/// depends on it.
-const F1_ROW: &str = "platform::PPCN_ARCHITECTURAL_INVARIANTS#AI-5";
-
-/// The row a manifest version out of order falls under: each snapshot names the snapshot it replaces.
-const F5_ROW: &str = "platform::PPCN_SUPERSESSION#SU-13";
 
 /// F5: each manifest version replaces the one before it. Version 0 seals on the genesis of the
 /// platform release it names. Version `n` seals on the store's version `n-1` of the same federation,
@@ -873,7 +971,7 @@ fn federation_authorities(manifest: &Value, store: &Path) -> std::collections::B
     out
 }
 
-/// F1: each member of each federation manifest the proposal carries is a sealed domain release. The
+/// F1: each member of each manifest the proposal carries is a sealed domain release. The
 /// store holds its seal under the member's release name, as the release's binding seal, or as its
 /// behavior seal when the release holds no binding seal (D104). The seal passes acceptance, and its
 /// release stands on the platform release the manifest seals against. Each refusal names the
@@ -883,7 +981,7 @@ fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMa
     let own = show(prop.get("name"));
     let platform = own.split_once('@').map(|(_, p)| p.to_string()).unwrap_or_default();
     let index = pgc_ri2_snapshot_format::names::read_index(store).unwrap_or_default();
-    for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "federation_manifest") {
+    for b in candidate_files.iter().filter_map(|f| blocks.get(f)).filter(|b| kind_of(b) == "manifest") {
         let manifest = show(b.at(&["envelope", "identity"]));
         for m in b.at(&["declaration", "members"]).map(Value::list).unwrap_or(&[]) {
             let (domain, release, seal) = (show(m.get("domain")), show(m.get("release")), show(m.get("seal")));
@@ -913,12 +1011,12 @@ fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMa
     broken
 }
 
-/// F3, F4, F6, F7 and F8: each subscription joins an event its publisher's seal publishes to a member
-/// event path in its subscriber's seal that takes only what the event carries; each member event path
-/// of each member is listed as a subscription; each member's sealed profile accepts the federation;
+/// F3, F4, F6, F7 and F8: each subscription joins an event its publisher's seal publishes to an event
+/// path in its subscriber's seal that takes only what the event carries; each path that takes another
+/// member's event is listed as a subscription; each member's sealed profile accepts the federation;
 /// each permitted request joins a caller whose workflow requests or asks the contract to a provider
-/// that holds the contract and a service path for it; and each request or ask of each member is
-/// permitted. Each finding starts with its law.
+/// that holds the contract and a service path for it, and a step that asks routes each reply; and each
+/// request or ask of each member is permitted. Each finding starts with its law.
 fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut members: HashMap<String, crate::fields::Index> = HashMap::new();
@@ -932,7 +1030,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         }
     }
     // F6: each member's own sealed profile accepts the federation the manifest composes
-    let federation = show(manifest.at(&["declaration", "federation"])).split("::").next().unwrap_or_default().to_string();
+    let federation = show(manifest.at(&["declaration", "federation"]));
     for (domain, index) in &members {
         let accepts = index.get(&format!("{domain}::DPNP_{}", domain.to_uppercase())).and_then(|p| p.at(&["declaration", "federations"]))
             .map(Value::list).unwrap_or(&[]).iter().any(|f| f.as_str() == Some(federation.as_str()));
@@ -940,9 +1038,12 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F6: member {domain} does not accept {federation}: its sealed profile names no such federation"));
         }
     }
+    // each path of a member that takes an event another member publishes
     let paths_of = |index: &crate::fields::Index, ns: &str| -> Vec<Value> {
-        index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "transport_ingress")
-            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("member_event").cloned()).collect::<Vec<_>>())
+        let own = format!("{ns}::");
+        index.iter().filter(|(id, b)| id.starts_with(&own) && kind_of(b) == "ingress")
+            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("event").cloned()).collect::<Vec<_>>())
+            .filter(|e| !show(e.get("event")).starts_with(&own))
             .collect()
     };
     let subs: Vec<(String, String, String)> = manifest.at(&["declaration", "subscriptions"]).map(Value::list).unwrap_or(&[]).iter()
@@ -952,14 +1053,13 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F3: the subscription to {event} names {publisher} and {subscriber}, and the manifest lists no such member"));
             continue;
         };
-        let id = format!("{publisher}::DBEV_{}", event.to_uppercase());
-        let Some(ev) = p.get(&id).filter(|e| e.at(&["declaration", "published"]) == Some(&Value::Bool(true))) else {
-            found.push(format!("F3: {subscriber} subscribes to {id}, which {publisher}'s seal does not publish"));
+        let Some(ev) = p.get(event).filter(|e| event.starts_with(&format!("{publisher}::")) && e.at(&["declaration", "published"]) == Some(&Value::Bool(true))) else {
+            found.push(format!("F3: {subscriber} subscribes to {event}, which {publisher}'s seal does not publish"));
             continue;
         };
-        let takes: Vec<Value> = paths_of(sub, subscriber).into_iter().filter(|m| show(m.get("from")) == *publisher && show(m.get("event")) == *event).collect();
+        let takes: Vec<Value> = paths_of(sub, subscriber).into_iter().filter(|m| show(m.get("event")) == *event).collect();
         if takes.is_empty() {
-            found.push(format!("F3: {subscriber} subscribes to {id}, and no member event path of its seal takes it"));
+            found.push(format!("F3: {subscriber} subscribes to {event}, and no event path of its seal takes it"));
         }
         for path in &takes {
             for i in path.get("inputs").map(Value::list).unwrap_or(&[]) {
@@ -970,16 +1070,17 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
                     Some(f) => carries.and_then(|c| c.get("with")).map(Value::list).unwrap_or(&[]).iter().any(|w| w.as_str() == Some(f)),
                 };
                 if carries.is_none() || !field_ok {
-                    found.push(format!("F3: {subscriber} takes {} from {id}, which the event does not carry", show(i.get("input"))));
+                    found.push(format!("F3: {subscriber} takes {} from {event}, which the event does not carry", show(i.get("input"))));
                 }
             }
         }
     }
     for (domain, index) in &members {
         for path in paths_of(index, domain) {
-            let key = (show(path.get("from")), show(path.get("event")), domain.clone());
-            if !subs.contains(&key) {
-                found.push(format!("F4: {domain} takes {} from {}, and the manifest lists no such subscription", key.1, key.0));
+            let event = show(path.get("event"));
+            let publisher = event.split("::").next().unwrap_or_default().to_string();
+            if !subs.contains(&(publisher, event.clone(), domain.clone())) {
+                found.push(format!("F4: {domain} takes {event}, and the manifest lists no such subscription"));
             }
         }
     }
@@ -988,7 +1089,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     let asked_by = |index: &crate::fields::Index, ns: &str| -> std::collections::BTreeSet<String> {
         let signs_in = index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "actor")
             .filter_map(|(_, b)| b.at(&["declaration", "signs_in_through"]).map(|c| show(Some(c))));
-        index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "workflow")
+        index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "atomic_workflow")
             .flat_map(|(_, b)| {
                 let requests = b.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")));
                 let asks = b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)));
@@ -1016,11 +1117,19 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and the seal of {provider} holds no such service contract"));
             continue;
         }
-        let serves = p.iter().filter(|(id, b)| id.starts_with(&format!("{provider}::")) && kind_of(b) == "transport_ingress")
+        let serves = p.iter().filter(|(id, b)| id.starts_with(&format!("{provider}::")) && kind_of(b) == "ingress")
             .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).to_vec())
             .any(|path| path.at(&["service", "contract"]).map(|v| show(Some(v))) == Some(contract.clone()));
         if !serves {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and no service path in the seal of {provider} takes it"));
+        }
+        // a step that waits for the answer has a route for every answer the contract gives (S12)
+        for step in c.iter().filter(|(id, b)| id.starts_with(&format!("{caller}::")) && kind_of(b) == "atomic_workflow")
+            .flat_map(|(_, b)| b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[])).filter(|st| st.str_at(&["ask"]) == Some(contract.as_str())) {
+            let routed: Vec<String> = step.get("on").map(Value::list).unwrap_or(&[]).iter().map(|o| show(o.get("outcome"))).collect();
+            for reply in p.get(contract).and_then(|s| s.at(&["declaration", "replies"])).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("outcome"))).filter(|r| !routed.contains(r)) {
+                found.push(format!("F7: a step of {caller} asks {contract}, and routes no reply {reply}"));
+            }
         }
     }
     // F8: each request or ask a member's workflow makes is permitted
@@ -1047,10 +1156,10 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
         let own = proposed(kind);
         if own.is_empty() { base.iter().filter(|(_, b)| kind_of(b) == kind).map(|(_, b)| b.clone()).collect() } else { own }
     };
-    if proposed("federation_constitution").is_empty() && proposed("federation_manifest").is_empty() {
+    if proposed("federation_constitution").is_empty() && proposed("manifest").is_empty() {
         return Vec::new();
     }
-    let manifests = in_force("federation_manifest");
+    let manifests = in_force("manifest");
     let mut found = Vec::new();
     for c in in_force("federation_constitution") {
         let id = show(c.at(&["envelope", "identity"]));
@@ -1074,7 +1183,6 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
                 say(&duty, format!("it starts at {starter}, which the manifest lists as no member"));
                 continue;
             };
-            let event = format!("{starter}::DBEV_{}", event.to_uppercase());
             if own.get(&event).is_none() {
                 say(&duty, format!("it starts on {event}, which the seal of {starter} does not hold"));
             }
@@ -1083,7 +1191,7 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
                 say(&duty, format!("{actor} answers for a missing reply, and the seal of {starter} declares no such actor"));
             }
             // each start path of the starting member, beside the workflow whose ingress holds it
-            let paths: Vec<(&Value, Value)> = own.iter().filter(|(id, b)| id.starts_with(&format!("{starter}::")) && kind_of(b) == "workflow")
+            let paths: Vec<(&Value, Value)> = own.iter().filter(|(id, b)| id.starts_with(&format!("{starter}::")) && kind_of(b) == "atomic_workflow")
                 .flat_map(|(_, w)| own.get(&show(w.at(&["declaration", "ingress"]))).and_then(|i| i.at(&["declaration", "paths"])).map(Value::list).unwrap_or(&[])
                     .iter().map(move |p| (w, p.clone())).collect::<Vec<_>>()).collect();
             let within = d.get("within").and_then(|v| if let Value::Int(n) = v { Some(*n) } else { None }).unwrap_or(0);
@@ -1112,7 +1220,7 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
                 if !paths.iter().any(|(_, p)| show(p.at(&["reply", "contract"])) == contract && show(p.at(&["reply", "outcome"])) == owes) {
                     say(&duty, format!("{starter} takes no reply {owes} of {contract}, so it cannot join the answers"));
                 }
-                let waits = |a: &String| paths.iter().any(|(_, p)| show(p.at(&["deadline", "record"])) == format!("{starter}::DPOT_{}", a.to_uppercase())
+                let waits = |a: &String| paths.iter().any(|(_, p)| show(p.at(&["deadline", "record"])) == format!("{starter}::DPRT_{}", a.to_uppercase())
                     && p.at(&["deadline", "after"]).is_some_and(|v| matches!(v, Value::Int(n) if *n > 0 && *n <= within)));
                 if !about.iter().all(waits) {
                     say(&duty, format!("{starter} sets no deadline within {within} seconds for the answer of {member}"));
@@ -1127,8 +1235,7 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
 /// The closure a record names: each policy artifact in force, with its authority, and the
 /// rows of the constitutions among them. A superseded artifact is no longer in force.
 fn closure_of(index: &Index, anchors: &Anchors) -> (Vec<(String, String)>, Vec<String>) {
-    let lane_of: HashMap<String, String> = index.get(&anchors.vocabulary).and_then(|v| v.at(&["declaration", "vocabulary"])).map(Value::list).unwrap_or(&[])
-        .iter().map(|e| (show(e.get("kind")), show(e.get("lane")))).collect();
+    let lane_of = lanes_in(index, &anchors.vocabulary);
     let superseded: HashSet<&str> = index.iter().filter_map(|(_, b)| b.str_at(&["envelope", "governance", "supersedes"])).collect();
     let in_force: Vec<(&String, &Value)> = index.iter()
         .filter(|(i, b)| !superseded.contains(i.as_str()) && lane_of.get(kind_of(b)).is_some_and(|l| POLICY_LANES.contains(&l.as_str())))
@@ -1147,7 +1254,7 @@ fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
     let definers: Vec<&String> = index.iter()
         .filter(|(_, b)| b.at(&["declaration", "defines"]).and_then(Value::as_map).is_some_and(|m| m.contains("machine_block")))
         .map(|(i, _)| i).collect();
-    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new() })
+    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE })
 }
 
 /// The checks only a baseline makes possible: nothing names a superseded artifact (SU-5, SU-6).

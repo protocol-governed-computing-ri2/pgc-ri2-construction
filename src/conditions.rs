@@ -13,7 +13,7 @@ use crate::value::Value;
 
 pub struct Rule {
     condition: String,
-    kind: Option<String>,
+    kinds: Option<Vec<String>>,
     lets: Vec<(String, Node)>,
     when: Option<Node>,
     each: Option<Node>,
@@ -27,16 +27,18 @@ fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(String::from)
 }
 
-/// Every condition the admitted constitutions and kind contracts define for the point `over`, in
-/// admission order. A kind contract's condition ranges over the kind the contract is for.
+/// Every condition the admitted constitutions and kind definitions define for the point `over`, in
+/// admission order. A kind definition's condition ranges over every kind it defines.
 pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> {
     let mut out = Vec::new();
     for (_, b) in admitted.iter() {
         let holder = b.at(&["envelope", "kind"]).and_then(Value::as_str);
-        if holder != Some("platform_constitution") && holder != Some("kind_contract") {
+        if holder != Some("platform_constitution") && holder != Some("kind_definition") {
             continue;
         }
-        let contract_for = if holder == Some("kind_contract") { b.at(&["declaration", "contract_for"]).and_then(Value::as_str).map(String::from) } else { None };
+        let defines: Option<Vec<String>> = (holder == Some("kind_definition")).then(|| {
+            b.at(&["declaration", "defines"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|e| text(e, "kind")).collect()
+        });
         for c in b.at(&["declaration", "conditions"]).map(Value::list).unwrap_or(&[]) {
             if text(c, "over").as_deref() != Some(over) {
                 continue;
@@ -51,7 +53,7 @@ pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> 
                 lets.push((n.clone(), parse(&text(l, "value").unwrap_or_default()).map_err(|e| format!("condition {name}: let {n}: {e}"))?));
             }
             out.push(Rule {
-                kind: contract_for.clone().or_else(|| text(c, "kind")),
+                kinds: defines.clone().or_else(|| text(c, "kind").map(|k| vec![k])),
                 lets,
                 when: expr("when")?,
                 each: expr("each")?,
@@ -66,19 +68,21 @@ pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> 
     Ok(out)
 }
 
-/// The names a condition reads, besides `x` and `it`.
-/// The conditions this construction's own code reports: the field language's, and those of its own
-/// steps. Every other condition is data in a constitution. Conditions read the list as `built_in`.
-const BUILT_IN: [&str; 15] = [
-    "block_part_missing_or_unlisted", "candidate_declares_no_identity", "candidate_differs_from_proposal",
+/// The conditions this construction's own code reports: the field language's, the counts of relations,
+/// those of its own steps, and those that look a federation's members up in the store. Every other
+/// condition is data in a constitution or a kind definition. Conditions read the list as `built_in`.
+const BUILT_IN: [&str; 19] = [
+    "accepted_membership", "block_part_missing_or_unlisted", "candidate_declares_no_identity", "candidate_differs_from_proposal",
     "candidate_has_no_block_or_more_than_one", "declaration_field_not_defined_by_kind",
-    "declaration_value_misfits_contract", "envelope_field_missing_or_unlisted", "envelope_value_misfits_definition",
-    "kind_absent_or_unregistered", "proposal_carries_policy_artifact",
-    "reference_has_no_exact_match_in_index", "reference_to_superseded_identity", "transform_reaches_an_effecting_capability",
+    "declaration_value_misfits_contract", "duty_discharged", "envelope_field_missing_or_unlisted", "envelope_value_misfits_definition",
+    "kind_absent_or_unregistered", "permitted_crossing", "pinned_members", "proposal_carries_policy_artifact",
+    "reference_has_no_exact_match_in_index", "reference_to_superseded_identity", "relation_count_wrong",
     "two_candidates_declare_one_identity", "vocabulary_not_named_by_profile",
 ];
 
-pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Value], proposer: Option<&str>) -> Ctx {
+/// The names a condition reads, besides `x` and `it`. `judged` is the rank of the last track being
+/// judged: 0 for policy, 1 for behavior and 2 for a whole release.
+pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Value], proposer: Option<&str>, judged: usize) -> Ctx {
     let all = V::Map(Rc::new(admitted.iter().map(|(i, b)| (i.clone(), from_value(b))).collect()));
     let vocab = admitted.get(vocabulary).and_then(|v| v.get("declaration")).map(from_value).unwrap_or(V::Null);
     Ctx {
@@ -89,6 +93,7 @@ pub fn context(admitted: &Index, vocabulary: &str, profile: &str, proposed: &[Va
             ("profile_id".into(), s(profile)),
             ("proposed".into(), V::List(Rc::new(proposed.iter().map(from_value).collect()))),
             ("proposer".into(), proposer.map(s).unwrap_or(V::Null)),
+            ("judged".into(), V::Int(judged as i64)),
             ("built_in".into(), V::List(Rc::new(BUILT_IN.iter().map(|c| s(c)).collect()))),
         ],
         admitted: all,
@@ -103,8 +108,8 @@ pub fn apply(rules: &[Rule], subjects: &[&Value], ctx: &Ctx) -> Result<Vec<(Stri
     let mut out = Vec::new();
     for rule in rules {
         for subject in subjects {
-            if let Some(k) = &rule.kind {
-                if subject.at(&["envelope", "kind"]).and_then(Value::as_str) != Some(k.as_str()) {
+            if let Some(kinds) = &rule.kinds {
+                if !subject.str_at(&["envelope", "kind"]).is_some_and(|k| kinds.iter().any(|x| x == k)) {
                     continue;
                 }
             }
