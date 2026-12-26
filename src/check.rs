@@ -177,6 +177,9 @@ pub struct Anchors {
     /// The rank of the last track being judged (`definitions::rank`). A rule that joins two tracks, and
     /// a count of relations, waits until the later track arrives.
     pub judged: usize,
+    /// The baseline as its seal holds it, before the proposal's removals, so a release can be compared
+    /// with the one before it (S14).
+    pub before: Option<Index>,
 }
 
 /// A condition that cannot be evaluated stops construction: an error never passes a rule.
@@ -484,7 +487,7 @@ fn find_anchors(profile: &str, policy_files: &[PathBuf], blocks: &HashMap<PathBu
         }
     }
     // a genesis holds every track, so construction judges it whole
-    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE })
+    Some(Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE, before: None })
 }
 
 /// Print the findings on artifacts the proposal builds on, by identity, and count those artifacts.
@@ -681,6 +684,7 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
     };
     if against {
         baseline_checks(candidate_files, blocks, closure, &index, &mut result);
+        kept_records(candidate_files, blocks, anchors.before.as_ref().unwrap_or(closure), &mut result);
     }
     let beyond = whole_rules(anchors, &index, candidate_files, blocks, &mut result);
     let mut refused = report("\nproposal (the candidates the closure judges)", candidate_files, &result, by_cond, &mut gaps, blocks, det);
@@ -854,6 +858,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     if claimed != profile {
         return refuse(det, format!("the proposal claims {profile}, and its baseline claims {claimed}"));
     }
+    let before = base.clone();
     // a removal names an artifact of the baseline outside the platform, and no candidate keeps it
     let proposed: HashSet<&str> = candidate_files.iter().filter_map(|f| ident(blocks.get(f))).collect();
     let mut removed_kinds: Vec<(String, String)> = Vec::new();
@@ -884,6 +889,7 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
     let named = anchors.proposed.iter().map(kind_of).chain(removed_kinds.iter().map(|(_, k)| k.as_str())).filter_map(|k| rank_of(&entries, k)).min();
     anchors.judged = last_track(&after, &anchors.vocabulary, named.unwrap_or(definitions::WHOLE));
     anchors.removed = removed_kinds;
+    anchors.before = Some(before);
     (det.closure, det.rules) = closure_of(&base, &anchors);
     println!("closure (the baseline that judges the proposal)");
     println!("  {} artifacts in force, from snapshot {baseline}", base.len());
@@ -1123,6 +1129,8 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         if !serves {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and no service path in the seal of {provider} takes it"));
         }
+        // the request and the waits fit the contract the provider seals now
+        found.extend(fits_contract(c, caller, p, contract));
         // a sign-in through a member proves only what that member's own people prove to it (G4)
         found.extend(sign_in_claims(c, caller, p, &provider, contract));
         // a step that waits for the answer has a route for every answer the contract gives (S12)
@@ -1307,7 +1315,7 @@ fn anchors_in(profile: &str, index: &Index) -> Option<Anchors> {
     let definers: Vec<&String> = index.iter()
         .filter(|(_, b)| b.at(&["declaration", "defines"]).and_then(Value::as_map).is_some_and(|m| m.contains("machine_block")))
         .map(|(i, _)| i).collect();
-    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE })
+    (definers.len() == 1).then(|| Anchors { machine_block: definers[0].clone(), vocabulary, profile: profile.to_string(), proposed: Vec::new(), proposer: None, removed: Vec::new(), judged: definitions::WHOLE, before: None })
 }
 
 /// The checks only a baseline makes possible: nothing names a superseded artifact (SU-5, SU-6).
@@ -1340,6 +1348,123 @@ fn baseline_checks(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>
             }
         }
     }
+}
+
+/// Each record type a change amends still fits every record stored under the release before it (S14).
+fn kept_records(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, before: &Index, result: &mut Findings) {
+    for f in candidate_files {
+        let Some(b) = blocks.get(f).filter(|b| kind_of(b) == "record_type") else { continue };
+        for why in breaks_stored(b, before) {
+            add(result, f, "compatible_change", "declaration", why);
+        }
+    }
+}
+
+/// How a record type breaks the records stored under the release before it, or nothing. A stored record
+/// holds a value of each old field's type, stands in one of the states it can rest in, and lies in its
+/// subdomain's database under the identity and the owner it was created with. The platform's own
+/// migration gives a new optional field its empty value, and makes no other change to a record.
+fn breaks_stored(new: &Value, before: &Index) -> Vec<String> {
+    let id = ident(Some(new)).unwrap_or("").to_string();
+    let Some(old) = before.get(&id) else { return Vec::new() };
+    let part = |b: &Value, k: &str| b.at(&["declaration", k]).cloned();
+    let words = |v: Option<&Value>| -> Vec<String> { v.map(Value::list).unwrap_or(&[]).iter().map(|x| show(Some(x))).collect() };
+    let mut out = Vec::new();
+    for k in ["subdomain", "identified_by", "same_when", "object_owner"] {
+        if part(old, k) != part(new, k) {
+            out.push(format!("S14: {id} changes {k}, which every stored record rests on"));
+        }
+    }
+    let (held, now) = (words(part(old, "reserves").as_ref()), words(part(new, "reserves").as_ref()));
+    if now.iter().any(|r| !held.contains(r)) {
+        out.push(format!("S14: {id} makes more fields share a reservation, and stored records may already hold one value twice"));
+    }
+    let states = |b: &Value, k: &str| words(b.at(&["declaration", "lifecycle", k]));
+    let (were, are) = (states(old, "states"), states(new, "states"));
+    for state in were.iter().filter(|s| !are.contains(s) && rests(old, &id, s, before)) {
+        out.push(format!("S14: {id} drops the state {state}, and a stored record may stand in it"));
+    }
+    let fields = |b: &Value| -> Vec<Value> { b.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[]).to_vec() };
+    let (old_fields, new_fields) = (fields(old), fields(new));
+    let name = |f: &Value| show(f.get("name"));
+    let required = |f: &Value| f.get("required") == Some(&Value::Bool(true));
+    for o in &old_fields {
+        let n = name(o);
+        let Some(f) = new_fields.iter().find(|f| name(f) == n) else {
+            out.push(format!("S14: {id} drops the field {n}, and stored records hold it"));
+            continue;
+        };
+        for k in ["type", "of", "role", "normalize", "numbered_within"] {
+            if o.get(k) != f.get(k) {
+                out.push(format!("S14: {id} changes the {k} of {n}, and stored records hold the old one"));
+            }
+        }
+        if required(f) && !required(o) {
+            out.push(format!("S14: {id} makes {n} required, and a stored record may lack it"));
+        }
+        // a value may be held in fewer states than before, or in states no stored record stands in
+        let wider = match (o.get("unique_within"), f.get("unique_within")) {
+            (_, None) => false,
+            (Some(a), Some(b)) if a == b => match (o.get("held_in"), f.get("held_in")) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(a), Some(b)) => { let a = words(Some(a)); words(Some(b)).iter().any(|s| !a.contains(s) && were.contains(s)) }
+            },
+            _ => true,
+        };
+        if wider {
+            out.push(format!("S14: {id} makes {n} unique where it was not, and stored records may already share a value"));
+        }
+    }
+    for f in new_fields.iter().filter(|f| !old_fields.iter().any(|o| name(o) == name(f))) {
+        if required(f) || !matches!(f.str_at(&["type"]), Some("text") | Some("yes_no")) {
+            out.push(format!("S14: {id} adds the field {}, and the platform has no empty value to give stored records: a new field is optional, and holds text or yes_no", name(f)));
+        }
+    }
+    out
+}
+
+/// Whether a stored record can stand in a state: a record starts there, or a workflow moves it there and
+/// keeps it. A workflow that deletes the record leaves nothing in the state.
+fn rests(old: &Value, id: &str, state: &str, before: &Index) -> bool {
+    let starts = old.at(&["declaration", "lifecycle", "initial"]).map(Value::list).unwrap_or(&[]).iter().any(|s| s.as_str() == Some(state));
+    let takes: Vec<&Value> = before.iter().map(|(_, b)| b).filter(|w| kind_of(w) == "atomic_workflow"
+        && w.at(&["declaration", "intent", "affects"]).map(Value::list).unwrap_or(&[]).iter().any(|a| a.str_at(&["target"]) == Some(id) && a.str_at(&["to"]) == Some(state))).collect();
+    let deletes = |w: &&Value| w.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter()
+        .any(|s| s.str_at(&["record_type"]) == Some(id) && s.str_at(&["state"]) == Some("platform::PBSW_DELETE_RECORD"));
+    starts || takes.is_empty() || !takes.iter().all(deletes)
+}
+
+/// F7: whether what a member asks of a service, and what it waits for, fit the contract its provider
+/// seals. A request gives each field the contract requires and no other. A reply path, and a field a step
+/// uses, name what the contract gives.
+fn fits_contract(c: &Index, caller: &str, p: &Index, contract: &str) -> Vec<String> {
+    let Some(s) = p.get(contract).and_then(|s| s.get("declaration")) else { return Vec::new() };
+    let takes: Vec<(String, bool)> = s.get("takes").and_then(Value::as_map).map(|m| m.0.iter().map(|(k, v)| (k.clone(), v.get("required") == Some(&Value::Bool(true)))).collect()).unwrap_or_default();
+    let replies = s.get("replies").map(Value::list).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for (id, b) in c.iter().filter(|(id, _)| id.starts_with(&format!("{caller}::"))) {
+        let items = |path: &[&str]| b.at(path).map(Value::list).unwrap_or(&[]).to_vec();
+        let requests = items(&["declaration", "requests"]).into_iter().filter(|r| r.str_at(&["contract"]) == Some(contract)).map(|r| (r, "takes", "field"));
+        let asks = items(&["declaration", "steps"]).into_iter().filter(|r| r.str_at(&["ask"]) == Some(contract)).map(|r| (r, "inputs", "input"));
+        for (r, list, key) in requests.chain(asks) {
+            let given: Vec<String> = r.get(list).map(Value::list).unwrap_or(&[]).iter().map(|i| show(i.get(key))).collect();
+            out.extend(takes.iter().filter(|(k, needed)| *needed && !given.contains(k)).map(|(k, _)| format!("F7: {id} asks {contract} and leaves out {k}, which the contract requires")));
+            out.extend(given.iter().filter(|g| !takes.iter().any(|(k, _)| k == *g)).map(|g| format!("F7: {id} gives {contract} the field {g}, which the contract does not take")));
+            for used in r.get("gives").and_then(Value::as_map).map(|m| m.0.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()).unwrap_or_default() {
+                if !replies.iter().any(|x| x.at(&["gives", &used]).is_some()) {
+                    out.push(format!("F7: {id} uses {used} from {contract}, and no reply of the contract gives it"));
+                }
+            }
+        }
+        for path in items(&["declaration", "paths"]).iter().filter_map(|x| x.get("reply")).filter(|r| r.str_at(&["contract"]) == Some(contract)) {
+            let waits = show(path.get("outcome"));
+            if !replies.iter().any(|x| show(x.get("outcome")) == waits) {
+                out.push(format!("F7: {id} waits for the reply {waits} from {contract}, which the contract never gives"));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1377,6 +1502,59 @@ mod tests {
         assert_eq!(refused("reply: {contract: b::DBSC_WORK}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
         assert!(refused("command: {operation_identity: a.ask}").is_empty());
         assert!(refused("deadline: {record: a::DPRT_THING}").is_empty());
+    }
+
+    /// S14: a release keeps what its stored records hold. Each change below starts from one record type, of
+    /// which `erased` holds no record, because the workflow that moves a record there deletes it.
+    #[test]
+    fn a_release_changes_a_record_type_only_as_its_stored_records_allow() {
+        let shape = "envelope:\n  identity: a::DPRT_THING\n  kind: record_type\ndeclaration:\n  subdomain: a::DPSD_ONE\n  identified_by: assigned\n  fields:\n    - {name: title, type: text, role: attribute, required: true, unique_within: service, held_in: [open]}\n    - {name: note, type: text, role: attribute, required: false}\n  lifecycle:\n    states: [open, closed, erased]\n    initial: [open]\n    final: [closed, erased]\n";
+        let workflow = |id: &str, to: &str, step: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  intent:\n    affects:\n      - {{target: a::DPRT_THING, from: open, to: {to}}}\n  steps:\n    - {{step: one, state: platform::{step}, record_type: a::DPRT_THING}}\n");
+        let before = index(&[("a::DPRT_THING", shape), ("a::DBWF_CLOSE", &workflow("a::DBWF_CLOSE", "closed", "PBSW_UPDATE_RECORD")), ("a::DBWF_ERASE", &workflow("a::DBWF_ERASE", "erased", "PBSW_DELETE_RECORD"))]);
+        let breaks = |old: &str, new: &str| {
+            assert!(old.is_empty() || shape.contains(old), "{old}");
+            let changed = index(&[("a::DPRT_THING", &shape.replacen(old, new, 1))]);
+            breaks_stored(changed.get("a::DPRT_THING").unwrap(), &before)
+        };
+        let new_field = |f: &str| breaks("  lifecycle:", &format!("    - {{name: extra, {f}}}\n  lifecycle:"));
+        // what every stored record already meets
+        for (old, new) in [("", ""), ("role: attribute, required: true", "role: attribute, required: false"), (", unique_within: service, held_in: [open]", ""),
+            ("states: [open, closed, erased]", "states: [open, closed, erased, paused]"), ("states: [open, closed, erased]", "states: [open, closed]")] {
+            assert_eq!(breaks(old, new), Vec::<String>::new(), "{new}");
+        }
+        assert!(new_field("type: text, role: attribute, required: false").is_empty());
+        // what a stored record may break
+        for (old, new, why) in [
+            ("subdomain: a::DPSD_ONE", "subdomain: a::DPSD_TWO", "changes subdomain"), ("identified_by: assigned", "identified_by: keyed_address", "changes identified_by"),
+            ("    - {name: note, type: text, role: attribute, required: false}\n", "", "drops the field note"), ("name: note, type: text", "name: note, type: yes_no", "changes the type of note"),
+            ("role: attribute, required: false", "role: attribute, required: true", "makes note required"), ("states: [open, closed, erased]", "states: [open, erased]", "drops the state closed"),
+            (", held_in: [open]", "", "makes title unique"), ("held_in: [open]", "held_in: [open, closed]", "makes title unique"), ("required: false}", "required: false, unique_within: service}", "makes note unique"),
+        ] {
+            let found = breaks(old, new);
+            assert!(found.len() == 1 && found[0].contains(why), "{why}: {found:?}");
+        }
+        for f in ["type: text, role: attribute, required: true", "type: whole_number, role: attribute, required: false"] {
+            assert!(new_field(f)[0].contains("adds the field extra"));
+        }
+    }
+
+    /// F7: a provider that changes its contract breaks the member that uses it, until both move together.
+    #[test]
+    fn a_request_and_a_wait_fit_the_contract_the_provider_seals() {
+        let caller = index(&[
+            ("a::DBWF_ASK", "envelope:\n  identity: a::DBWF_ASK\n  kind: atomic_workflow\ndeclaration:\n  requests:\n    - contract: b::DBSC_WORK\n      takes: [{field: reference, from: reference}]\n"),
+            ("a::DBTI_HEAR", "envelope:\n  identity: a::DBTI_HEAR\n  kind: ingress\ndeclaration:\n  paths:\n    - {path: one, reply: {contract: b::DBSC_WORK, outcome: done}}\n"),
+        ]);
+        let against = |takes: &str, outcome: &str| {
+            let b = index(&[("b::DBSC_WORK", &format!("envelope:\n  identity: b::DBSC_WORK\n  kind: service_contract\ndeclaration:\n  takes: {{{takes}}}\n  replies:\n    - {{outcome: {outcome}, gives: {{}}}}\n"))]);
+            fits_contract(&caller, "a", &b, "b::DBSC_WORK")
+        };
+        let reference = "reference: {holds: text, required: true}";
+        assert!(against(reference, "done").is_empty());
+        assert!(against(&format!("{reference}, note: {{holds: text, required: false}}"), "done").is_empty());
+        assert!(against(&format!("{reference}, date: {{holds: text, required: true}}"), "done")[0].contains("leaves out date"));
+        assert!(against("person: {holds: text, required: false}", "done")[0].contains("does not take"));
+        assert!(against(reference, "finished")[0].contains("which the contract never gives"));
     }
 
     /// F7: the provider proves that its people control their address, so a sign-in through it proves

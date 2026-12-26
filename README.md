@@ -82,8 +82,8 @@ proposals. The two readers must give the same report for every genesis proposal 
 defect. From a platform folder:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
-  registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
+python3 -I ../../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../../pgc-ri2-construction/target/release/construct \
+  registry:../../registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
 `tools/tests/baseline_cases.py` tests the baseline rules, and `tools/tests/acceptance_cases.py`

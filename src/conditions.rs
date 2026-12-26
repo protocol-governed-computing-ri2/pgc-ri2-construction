@@ -71,9 +71,9 @@ pub fn conditions_in(admitted: &Index, over: &str) -> Result<Vec<Rule>, String> 
 /// The conditions this construction's own code reports: the field language's, the counts of relations,
 /// those of its own steps, and those that look a federation's members up in the store. Every other
 /// condition is data in a constitution or a kind definition. Conditions read the list as `built_in`.
-const BUILT_IN: [&str; 19] = [
+const BUILT_IN: [&str; 20] = [
     "accepted_membership", "block_part_missing_or_unlisted", "candidate_declares_no_identity", "candidate_differs_from_proposal",
-    "candidate_has_no_block_or_more_than_one", "declaration_field_not_defined_by_kind",
+    "candidate_has_no_block_or_more_than_one", "compatible_change", "declaration_field_not_defined_by_kind",
     "declaration_value_misfits_contract", "duty_discharged", "envelope_field_missing_or_unlisted", "envelope_value_misfits_definition",
     "kind_absent_or_unregistered", "permitted_crossing", "pinned_members", "proposal_carries_policy_artifact",
     "reference_has_no_exact_match_in_index", "reference_to_superseded_identity", "relation_count_wrong",

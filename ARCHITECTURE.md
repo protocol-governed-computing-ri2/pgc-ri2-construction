@@ -49,7 +49,7 @@ A proposal has two parts, and construction treats them in order.
    admitted closure.
 
 **Every rule comes from the closure.** The claimed profile names the kind vocabulary. One
-constitution defines the machine block. Each kind contract defines its declarations. Each
+constitution defines the machine block. Each kind definition defines its declarations. Each
 constitution row names, in `refuses_when`, the condition it refuses. Construction evaluates each
 condition in the condition language, and names the row behind each refusal as
 `<constitution>#<requirement>`. A condition that no row names is reported as a gap, never silently
@@ -93,10 +93,15 @@ digests all agree still fails when an artifact breaks a rule.
   an amendment or a removal, construction judges the whole package again;
 - **sealing and tokenization:** leaves, projections, the root, the addresses and the execution plan;
 - **one head per system:** one successor of each snapshot in a system's chain;
-- **a federation's manifest:** each member is a sealed binding in the store (F1, F2), each
-  subscription meets a published event and a path that takes it (F3, F4), each version seals on the
-  one before it (F5), and each member's profile accepts the federation (F6). It reports how many
-  authorities the members answer to;
+- **the safety of a change:** construction compares each record type with the release before it, and
+  refuses a change that a stored record does not meet (S14). It refuses a domain's change that also
+  proposes a declaration of the platform (P6);
+- **the graph of a release:** every relation reaches its declared kind in its declared count, and every
+  arrival, circle of starts and disclosure has an answer in the declarations;
+- **a federation's manifest and duties:** each member is a sealed release in the store (F1, F2), each
+  subscription and request joins a member that makes it to one that takes it (F3, F4, F7, F8), each
+  version seals on the one before it (F5), each member's profile accepts the federation (F6), and the
+  members can do every duty together (F9, F10). It reports how many authorities the members answer to;
 - **signing:** for a profile that asks for a signed manifest, construction signs each snapshot it
   seals with `--sign`, and verifies each one it accepts against `--trust` (`SPECIFICATION.md` §5 in
   `pgc-ri2-snapshot`);
@@ -105,41 +110,43 @@ digests all agree still fails when an artifact breaks a rule.
 
 **It never:**
 
-- **holds a rule in code.** Code implements only construction's own steps and the field language.
+- **holds a rule about any one platform or domain.** Code implements only construction's own steps, the
+  field language and the walks over a whole release. A row of a constitution names each condition the
+  code reports.
 - **reads a file the proposal does not list**, or a file whose digest differs from the listed one.
 - **seals part of a proposal.** It admits a proposal whole, or writes no snapshot.
-- **runs a component or reads a record.** An execution runtime binding names a component by digest. Construction
+- **runs a component or reads a record.** A realization binding names a component by digest. Construction
   admits the binding on its declaration alone.
-- **accepts a policy artifact in a change.** Policy change after genesis needs its own gate.
+- **seals policy together with what it judges.** Each lane arrives in a proposal of its own.
 
 ## 6. Try it: admit the genesis, then watch a rule refuse
 
 ```sh
-cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/local_unsigned
-../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml --evidence ../../evidence
+cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/local_unsigned
+../../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml --evidence ../../../evidence
 ```
 
 ```
-  ok      PBSC_LOCAL_UNSIGNED.md
-  ok      PBST_LOCAL_UNSIGNED.md
-  ok      PBUP_LOCAL_UNSIGNED.md
+  ok      PERB_KEYED_HASH.md
+  ok      PERB_MUTATE_EXTERNAL.md
+  ok      PERB_OBSERVE_EXTERNAL.md
 
-closure: 72 admitted · proposal: 16 candidates, 0 refused
-recorded 3d84f672…
+closure: 93 admitted · proposal: 38 candidates, 0 refused
+recorded 975e1e79…
 ```
 
 Now run the planted defects through both readers:
 
 ```sh
-python3 -I ../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../pgc-ri2-construction/target/release/construct \
-  registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
+python3 -I ../../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../../pgc-ri2-construction/target/release/construct \
+  registry:../../registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
 ```
 
 ```
-same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
-same      refused  GENESIS_LOCAL_UNSIGNED  → EN-2
+same      admitted lookalike: an evidence obligation that observes what it needs
+same      admitted lookalike: the first artifact of a registered kind
 
-41 cases, 0 failed
+109 cases, 0 failed
 ```
 
 ### What just happened
@@ -155,7 +162,8 @@ rules agree**, so neither reader's code can be quietly holding a rule of its own
 src/
     main.rs         the command surface: judge, seal, accept
     check.rs        admission: the closure, the candidates, the baseline rules
-    fields.rs       the field language each kind contract uses
+    definitions.rs  the reader of the kind vocabulary and the kind definitions
+    fields.rs       the field language each kind definition uses
     conditions.rs   the runner that applies each constitution's conditions
     yaml.rs         the YAML subset the lane artifacts use, and nothing more
     seal.rs         sealing and acceptance
@@ -186,7 +194,7 @@ cargo test
 cd ~/protocol-governed-computing-ri2 && bash pgc-ri2-conformance/conform.sh
 ```
 
-The regression runs three sets of planted defects against construction: parity, which compares it
+The regression runs several sets of planted defects against construction: parity, which compares it
 with the reference checker; the baseline cases, which test changes against a sealed snapshot; and
 the acceptance cases, which forge sealed snapshots that must fail. It then seals every proposal in
 order, and each sealed identity must match the one before.
