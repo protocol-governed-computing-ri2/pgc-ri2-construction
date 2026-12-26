@@ -903,14 +903,14 @@ fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Opti
         if !broken.is_empty() {
             println!("\nthe federation's members, looked up in the store");
             for (manifest, why) in &broken {
-                let why = if ["F1:", "F3:", "F4:", "F5:", "F6:", "F7:", "F8:", "F9:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
+                let why = if ["F1:", "F3:", "F4:", "F5:", "F6:", "F7:", "F8:", "F9:", "W3:"].iter().any(|l| why.starts_with(l)) { why.clone() } else { format!("F1: {why}") };
                 println!("  refused {manifest} · {why}");
                 // each law has its rule, and the rows that name the rule refuse
                 let (condition, at) = match &why[..2] {
                     "F3" | "F4" => ("permitted_crossing", "declaration.subscriptions"),
                     "F5" => ("pinned_members", "envelope.identity"),
                     "F6" => ("accepted_membership", "declaration.members"),
-                    "F7" | "F8" => ("permitted_crossing", "declaration.requests"),
+                    "F7" | "F8" | "W3" => ("permitted_crossing", "declaration.requests"),
                     "F9" => ("duty_discharged", "declaration.duties"),
                     _ => ("pinned_members", "declaration.members"),
                 };
@@ -1142,8 +1142,40 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             }
         }
     }
+    found.extend(circles(&members));
     found.sort();
     found
+}
+
+/// W3 across members: no workflow starts itself again through events, requests and replies alone. Each
+/// member's own seal has passed the rule inside one domain, so a circle here crosses members. A
+/// deadline or a person ends the walk, since neither starts by itself.
+fn circles(members: &HashMap<String, Index>) -> Vec<String> {
+    let texts = |v: Option<&Value>| -> Vec<String> { v.map(Value::list).unwrap_or(&[]).iter().map(|x| show(Some(x))).collect() };
+    let mut flows: Vec<(String, Vec<String>, Vec<String>, Vec<Value>)> = Vec::new();
+    for (domain, index) in members {
+        for (id, w) in index.iter().filter(|(id, b)| id.starts_with(&format!("{domain}::")) && kind_of(b) == "atomic_workflow") {
+            let asks = w.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")))
+                .chain(w.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)))).collect();
+            let paths = w.str_at(&["declaration", "ingress"]).and_then(|i| index.get(i)).and_then(|i| i.at(&["declaration", "paths"])).map(Value::list).unwrap_or(&[]).to_vec();
+            flows.push((id.clone(), texts(w.at(&["declaration", "announces"])), asks, paths));
+        }
+    }
+    let starts = |a: &(String, Vec<String>, Vec<String>, Vec<Value>), b: &(String, Vec<String>, Vec<String>, Vec<Value>)| b.3.iter().any(|p| {
+        let of = |trigger: &str, field: &str| p.str_at(&[trigger, field]).map(String::from);
+        of("event", "event").is_some_and(|e| a.1.contains(&e)) || of("service", "contract").is_some_and(|c| a.2.contains(&c))
+            || of("reply", "contract").is_some_and(|c| a.3.iter().any(|q| q.str_at(&["service", "contract"]) == Some(c.as_str())))
+    });
+    let next: Vec<Vec<usize>> = flows.iter().map(|a| (0..flows.len()).filter(|&j| starts(a, &flows[j])).collect()).collect();
+    (0..flows.len()).filter(|&i| {
+        let (mut seen, mut todo) = (HashSet::new(), next[i].clone());
+        while let Some(j) = todo.pop() {
+            if seen.insert(j) {
+                todo.extend(&next[j]);
+            }
+        }
+        seen.contains(&i)
+    }).map(|i| format!("W3: {} starts itself again through events, requests and replies alone, and every circle passes through a deadline or a person", flows[i].0)).collect()
 }
 
 /// The identifications a domain declares for its actors.
@@ -1320,6 +1352,31 @@ mod tests {
             index.insert(id.to_string(), yaml::read(text, false).unwrap());
         }
         index
+    }
+
+    /// W3: `a::DBWF_ASK` requests what `b::DBWF_SERVE` serves, and b's event starts a's workflow again. A
+    /// person who starts it instead breaks the circle.
+    #[test]
+    fn a_circle_across_members_is_refused_unless_a_person_starts_it() {
+        let workflow = |id: &str, ingress: &str, more: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  ingress: {ingress}\n{more}");
+        let ingress = |id: &str, trigger: &str| format!("envelope:\n  identity: {id}\n  kind: ingress\ndeclaration:\n  paths:\n    - path: one\n      {trigger}\n");
+        let b = index(&[
+            ("b::DBWF_SERVE", &workflow("b::DBWF_SERVE", "b::DBTI_SERVE", "  announces: [b::DBEV_SERVED]\n")),
+            ("b::DBTI_SERVE", &ingress("b::DBTI_SERVE", "service: {contract: b::DBSC_WORK}")),
+        ]);
+        let refused = |trigger: &str| {
+            let a = index(&[
+                ("a::DBWF_ASK", &workflow("a::DBWF_ASK", "a::DBTI_ASK", "  requests:\n    - {contract: b::DBSC_WORK}\n")),
+                ("a::DBTI_ASK", &ingress("a::DBTI_ASK", trigger)),
+            ]);
+            let mut found = circles(&HashMap::from([("a".to_string(), a), ("b".to_string(), b.clone())]));
+            found.sort();
+            found.iter().map(|f| f.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(refused("event: {event: b::DBEV_SERVED}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
+        assert_eq!(refused("reply: {contract: b::DBSC_WORK}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
+        assert!(refused("command: {operation_identity: a.ask}").is_empty());
+        assert!(refused("deadline: {record: a::DPRT_THING}").is_empty());
     }
 
     /// F7: the provider proves that its people control their address, so a sign-in through it proves
