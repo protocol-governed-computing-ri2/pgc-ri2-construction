@@ -99,3 +99,7 @@ forges snapshots that acceptance must refuse.
 
 The YAML subset reader lives here, so construction accepts exactly the syntax the reference checker
 accepts, and refuses everything else.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
