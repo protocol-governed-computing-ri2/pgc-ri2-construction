@@ -1015,8 +1015,9 @@ fn federation_members(prop: &Value, candidate_files: &[PathBuf], blocks: &HashMa
 /// path in its subscriber's seal that takes only what the event carries; each path that takes another
 /// member's event is listed as a subscription; each member's sealed profile accepts the federation;
 /// each permitted request joins a caller whose workflow requests or asks the contract to a provider
-/// that holds the contract and a service path for it, and a step that asks routes each reply; and each
-/// request or ask of each member is permitted. Each finding starts with its law.
+/// that holds the contract and a service path for it, a step that asks routes each reply, and a sign-in
+/// proves no more than its provider does; and each request or ask of each member is permitted. Each
+/// finding starts with its law.
 fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut members: HashMap<String, crate::fields::Index> = HashMap::new();
@@ -1087,8 +1088,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     // F7: each permitted request joins a caller that requests or asks it to a provider that serves it.
     // An actor the platform signs in through another member's service asks it too (D138)
     let asked_by = |index: &crate::fields::Index, ns: &str| -> std::collections::BTreeSet<String> {
-        let signs_in = index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "actor")
-            .filter_map(|(_, b)| b.at(&["declaration", "signs_in_through"]).map(|c| show(Some(c))));
+        let signs_in = known_by(index, ns).into_iter().filter_map(|b| b.at(&["declaration", "signs_in_through"]).map(|c| show(Some(c)))).collect::<Vec<_>>();
         index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "atomic_workflow")
             .flat_map(|(_, b)| {
                 let requests = b.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")));
@@ -1123,6 +1123,8 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         if !serves {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and no service path in the seal of {provider} takes it"));
         }
+        // a sign-in through a member proves only what that member's own people prove to it (G4)
+        found.extend(sign_in_claims(c, caller, p, &provider, contract));
         // a step that waits for the answer has a route for every answer the contract gives (S12)
         for step in c.iter().filter(|(id, b)| id.starts_with(&format!("{caller}::")) && kind_of(b) == "atomic_workflow")
             .flat_map(|(_, b)| b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[])).filter(|st| st.str_at(&["ask"]) == Some(contract.as_str())) {
@@ -1142,6 +1144,25 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+/// The identifications a domain declares for its actors.
+fn known_by(index: &Index, ns: &str) -> Vec<Value> {
+    index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "domain_identification").map(|(_, b)| b.clone()).collect()
+}
+
+/// F7: a sign-in through another member's service proves only what that member proves about its own
+/// people (G4). Each finding names a fact the caller claims and the provider does not prove.
+fn sign_in_claims(c: &Index, caller: &str, p: &Index, provider: &str, contract: &str) -> Vec<String> {
+    let proves = |b: &Value| -> Vec<String> { b.at(&["declaration", "proves"]).map(Value::list).unwrap_or(&[]).iter().map(|f| show(Some(f))).collect() };
+    let known: Vec<String> = known_by(p, provider).iter()
+        .filter(|i| p.get(i.str_at(&["declaration", "identifies"]).unwrap_or("")).is_some_and(|a| a.str_at(&["declaration", "kind"]) == Some("person")))
+        .flat_map(&proves).collect();
+    known_by(c, caller).iter().filter(|b| b.str_at(&["declaration", "signs_in_through"]) == Some(contract))
+        .flat_map(|b| proves(b).into_iter().filter(|f| !known.contains(f))
+            .map(|fact| format!("F7: {} says that a sign-in through {contract} proves {fact}, and {provider} proves no such fact about its people", show(b.at(&["envelope", "identity"]))))
+            .collect::<Vec<_>>())
+        .collect()
 }
 
 /// F9: each member a duty names can do its part. The constitution and the manifest are the proposal's
@@ -1286,5 +1307,34 @@ fn baseline_checks(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>
                 add(result, f, "reference_to_superseded_identity", "block.envelope.governance.supersedes", format!("{bid} in the baseline still names {p}, which {succ} supersedes; propose its successor too"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(blocks: &[(&str, &str)]) -> Index {
+        let mut index = Index::default();
+        for (id, text) in blocks {
+            index.insert(id.to_string(), yaml::read(text, false).unwrap());
+        }
+        index
+    }
+
+    /// F7: the provider proves that its people control their address, so a sign-in through it proves
+    /// that and nothing more.
+    #[test]
+    fn a_sign_in_proves_no_more_than_the_member_it_goes_through() {
+        let provider = index(&[
+            ("home::DBAC_PERSON", "envelope:\n  identity: home::DBAC_PERSON\n  kind: actor\ndeclaration:\n  kind: person\n"),
+            ("home::DEID_PERSON", "envelope:\n  identity: home::DEID_PERSON\n  kind: domain_identification\ndeclaration:\n  identifies: home::DBAC_PERSON\n  proves: [controls_the_address]\n"),
+        ]);
+        let caller = |facts: &str| index(&[
+            ("shop::DEID_PERSON", &format!("envelope:\n  identity: shop::DEID_PERSON\n  kind: domain_identification\ndeclaration:\n  signs_in_through: home::DBSC_REGISTRATION\n  proves: [{facts}]\n")),
+        ]);
+        let claims = |facts: &str| sign_in_claims(&caller(facts), "shop", &provider, "home", "home::DBSC_REGISTRATION");
+        assert!(claims("controls_the_address").is_empty());
+        assert_eq!(claims("controls_the_address, holds_the_key"), ["F7: shop::DEID_PERSON says that a sign-in through home::DBSC_REGISTRATION proves holds_the_key, and home proves no such fact about its people"]);
     }
 }

@@ -73,16 +73,15 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         }
     };
     let mut operations = Vec::new();
-    for (ingress_id, ingress) in of_kind("ingress") {
-        // the command path holds the public name (T1); an ingress with no command path answers no
-        // operation, since only an event starts its runs
-        let Some(command) = decl(ingress, &["paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command")) else { continue };
-        let public = command.str_at(&["operation_identity"]).unwrap_or("");
+    for (ingress_id, _) in of_kind("ingress") {
         let ns = ingress_id.split("::").next().unwrap_or("");
         let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
             .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
         let workflow = one("atomic_workflow", &["ingress"], ingress_id)?;
         let egress = workflow.map(|(_, w)| text(w, &["egress"])).filter(|e| live.contains_key(&e.to_string()));
+        // the operation's public name. Its egress holds it whether or not a caller may command the
+        // workflow, so a workflow that only a request, a reply, an event or time starts has one too
+        let public = egress.and_then(|e| live.get(&e.to_string())).map(|e| text(e, &["operation_identity"])).unwrap_or("");
         // the workflow's grant set holds every grant that lets it start; before the binding
         // seals the plan names none, and execution starts no run (T3)
         let security = match workflow { Some((w, _)) => one("grant_set", &["workflow"], w)?, None => None };
