@@ -82,6 +82,17 @@ Both are leaves, so the identity covers them, and the runtime works nothing out.
 claimed profile requires, and runs the composition rules again over the leaves. A snapshot whose
 digests all agree still fails when an artifact breaks a rule.
 
+**What a specification holds.** Construction takes a machine-readable model as its source, and its parts follow the five layers
+(`1b` §2):
+
+| Layer | Parts |
+|---|---|
+| Language and rules | The kinds, relations and aggregates; the rules that apply, their scope and their class |
+| Specification | Domains and subdomains; workflows with their steps and the capability each carries; record types, relation types and the owner of each transition; contracts; interactions |
+| Execution | The declared rules for one transaction, for reads a decision rests on, for repeats and for recovery. What a run does belongs to its evidence |
+| Binding | The identification of each actor, a grant for each start path, the component behind each contract, and each evidence obligation |
+| Across all | What stays open, and the identity of every snapshot and manifest |
+
 ## 5. What it owns, and what it never does
 
 **It owns:**
@@ -201,7 +212,7 @@ order, and each sealed identity must match the one before.
 
 ## 10. Where the architecture is explained
 
-- `pgc-ri2-transformation/design/DESIGN.md`: the spine, the determination
-  contract (Part III) and the platform policy lane (Part VI).
+- `.github/ARCHITECTURE.md`: the lanes, the order of sealing and the record every decision leaves.
+- `pgc-ri2-platforms/ARCHITECTURE.md`: how a constitution row decides a requirement.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the bytes construction seals and acceptance checks.
-- `pgc-ri2-transformation/design/4c_design_condition_language.md`: the language every cross-artifact rule uses.
+- `pgc-ri2-snapshot/SPECIFICATION.md` §6: the language every cross-artifact rule uses.

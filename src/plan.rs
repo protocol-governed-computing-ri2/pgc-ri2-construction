@@ -105,7 +105,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            // a step names a component contract, or a state operation (design 3b, D104), and its own
+            // a step names a component contract, or a state operation (D104), and its own
             // identity, a word, which is its address: `next` routes to it and an input names it (S6)
             let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
