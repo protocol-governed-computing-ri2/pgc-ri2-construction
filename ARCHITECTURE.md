@@ -131,7 +131,7 @@ cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/signed_federate
   ok      PERB_MUTATE_EXTERNAL.md
   ok      PERB_OBSERVE_EXTERNAL.md
 
-closure: 93 admitted · proposal: 40 candidates, 0 refused
+closure: 96 admitted · proposal: 40 candidates, 0 refused
 recorded 975e1e79…
 ```
 
