@@ -122,8 +122,8 @@ digests all agree still fails when an artifact breaks a rule.
 ## 6. Try it: admit the genesis, then watch a rule refuse
 
 ```sh
-cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/local_unsigned
-../../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml --evidence ../../../evidence
+cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/signed_federated
+../../../pgc-ri2-construction/target/release/construct construction_proposals/GENESIS_SIGNED_FEDERATED.yaml --evidence ../../../evidence
 ```
 
 ```
@@ -131,7 +131,7 @@ cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/local_unsigned
   ok      PERB_MUTATE_EXTERNAL.md
   ok      PERB_OBSERVE_EXTERNAL.md
 
-closure: 93 admitted · proposal: 38 candidates, 0 refused
+closure: 93 admitted · proposal: 40 candidates, 0 refused
 recorded 975e1e79…
 ```
 
@@ -139,7 +139,7 @@ Now run the planted defects through both readers:
 
 ```sh
 python3 -I ../../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../../pgc-ri2-construction/target/release/construct \
-  registry:../../registry construction_proposals/GENESIS_LOCAL_UNSIGNED.yaml verification/defects/PARITY_CASES.json
+  registry:../../registry construction_proposals/GENESIS_SIGNED_FEDERATED.yaml verification/defects/PARITY_CASES.json
 ```
 
 ```

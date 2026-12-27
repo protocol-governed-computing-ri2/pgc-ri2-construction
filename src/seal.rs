@@ -14,21 +14,35 @@ use pgc_ri2_snapshot_format::{accept, canonical, digest, holders, leaf_path, Hol
 use crate::definitions;
 use crate::fields::Index;
 
-/// What construction admitted, ready to seal.
-/// The operator key construction signs with (`--sign`), and the public key acceptance trusts
-/// (`--trust`, or else the signing key's own). Each is set once, from the command line.
+/// The operator key construction signs with, from `--sign`, and the public key acceptance trusts, from
+/// `--trust`. With neither, construction finds each key at its fixed place beside the store.
 pub static SIGN: OnceLock<PathBuf> = OnceLock::new();
 pub static TRUST: OnceLock<String> = OnceLock::new();
 
-fn trusted() -> Result<String, String> {
+/// The public key acceptance trusts for the snapshot in `dir`.
+fn trusted(dir: &Path, claimed: &str) -> Result<String, String> {
     if let Some(t) = TRUST.get() {
         return Ok(t.clone());
     }
     match SIGN.get() {
         Some(key) => signature::public_of(key),
-        None => Err("the claimed profile asks for a signed snapshot: give --trust <public key file>, or --sign <operator key file>".into()),
+        None => signature::trusted_beside(dir, claimed),
     }
 }
+
+/// The key that signs what this seal adds to `store`. Construction alone reads it, and only to seal.
+fn signing(store: &Path, profile: &str) -> Result<PathBuf, String> {
+    let key = match SIGN.get() {
+        Some(k) => k.clone(),
+        None => signature::signer_key(store, profile)?,
+    };
+    if !key.is_file() {
+        return Err(format!("{profile} asks for a signed snapshot, and {} holds no operator key: make one with construct --operator-key, or give --sign <operator key file>", key.display()));
+    }
+    Ok(key)
+}
+
+/// What construction admitted, ready to seal.
 
 pub struct Admitted {
     pub all: Index,
@@ -278,11 +292,7 @@ pub fn seal(a: &Admitted, out: &Path, components: Option<&Path>) -> Result<Strin
     // A profile that asks for a signed snapshot has the operator sign every snapshot that claims it
     // (A-7, A-15). Refuse before sealing anything when no key is given.
     let signed = a.all.get(&a.profile).is_some_and(signature::required);
-    let key = match (signed, SIGN.get()) {
-        (true, None) => return Err(format!("{} asks for a signed snapshot: give --sign <operator key file>", a.profile)),
-        (true, Some(k)) => Some(k.clone()),
-        (false, _) => None,
-    };
+    let key = if signed { Some(signing(out, &a.profile)?) } else { None };
     let (root, leaves) = build(a, components)?;
     let id = digest(&root);
     let name = seal_name(a)?;
@@ -450,6 +460,12 @@ pub fn accept(dir: &Path) -> Result<String, String> {
     let pending = against_profile(dir, &c.claimed, &c.profile, &c.projections)?;
     components_held(dir)?;
     projections_rederived(dir, &c.claimed)?;
+    // The operator signed the snapshot's identity, and the key that signed it is the one the verifier
+    // trusts (A-7, A-15). The signature comes last, so a snapshot whose own content breaks a rule
+    // says which rule, whoever signed it.
+    if signature::required(&c.profile) {
+        signature::verify(dir, &trusted(dir, &c.claimed)?)?;
+    }
     let pending = if pending.is_empty() { String::new() } else { format!("; pending: {}", pending.join(", ")) };
     Ok(format!("accepted snapshot {}: {} leaves, claims {}{pending}", c.identity, c.leaves, c.claimed))
 }
@@ -507,9 +523,8 @@ fn against_profile(dir: &Path, claimed: &str, profile: &Value, projections: &[St
         match item {
             // Integrity recomputed every digest from the leaf bytes above.
             "integrity_recomputed_from_constituent_bytes" => {}
-            // The operator signed the snapshot's identity, and the key that signed it is the one
-            // the verifier trusts (A-7, A-15).
-            signature::DISCHARGE => signature::verify(dir, &trusted()?)?,
+            // `accept` verifies the signature last
+            signature::DISCHARGE => {}
             "composition_conformance_rules_pass" => {
                 let (_, all) = load(dir)?;
                 let refused = crate::check::composition_holds(claimed, &all, named_part(dir)?);

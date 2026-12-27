@@ -6,11 +6,14 @@
 //! construction finds the baseline by its identity.
 //! `construct --accept <snapshot-dir> [--trust <public key file>]`: check a sealed snapshot before
 //! anything runs against it.
-//! `construct --keygen <base>`: make an operator key, `<base>.key` and `<base>.pub`.
+//! `construct --operator-key <folder> <platform>`: give a platform its operator key, for the store
+//! `<folder>/snapshots`: the private key in `<folder>/signer/<platform>.key`, and the public key every
+//! node trusts in `<folder>/data/keys/<platform>.pub`. A key that exists stays.
 //!
 //! A profile whose genesis discharge names a signed manifest (A-7, A-15) has construction sign each
-//! snapshot that claims it with `--sign <operator key file>`, and verify each one it accepts against
-//! `--trust <public key file>`, or else against the signing key's own public key. The signature sits
+//! snapshot that claims it, and verify each one it accepts. Construction finds both keys at their
+//! fixed places beside the store. `--sign <operator key file>` and `--trust <public key file>` name
+//! others. The signature sits
 //! beside the snapshot, in `<store>/signatures/<identity>.json` (SPECIFICATION.md §5).
 //! The inspector (`inspect` in `pgc-ri2-snapshot`) reads a sealed snapshot for tools and people.
 //!
@@ -32,15 +35,15 @@ mod yaml;
 
 use std::path::Path;
 
-const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir> [--components <dir>]] [--sign <key file>] [--trust <public key file>]\n       construct --accept <snapshot-dir> [--trust <public key file>]\n       construct --keygen <base>";
+const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir> [--components <dir>]] [--sign <key file>] [--trust <public key file>]\n       construct --accept <snapshot-dir> [--trust <public key file>]\n       construct --operator-key <folder> <platform>";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match a.as_slice() {
-        ["--keygen", base] => match pgc_ri2_snapshot_format::signature::keygen(Path::new(base)) {
+        ["--operator-key", folder, platform] => match pgc_ri2_snapshot_format::signature::operator_key(Path::new(folder), platform) {
             Ok(public) => {
-                println!("operator key {base}.key, public key {public}");
+                println!("operator key {folder}/signer/{platform}.key, public key {public}");
                 0
             }
             Err(why) => {
