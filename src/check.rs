@@ -589,7 +589,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
         Ok(p) => p,
         Err(e) => {
             println!("refused: {} is malformed: {e}", name(proposal));
-            det.closure_failed = true;
+            det.lacks("a_well_formed_proposal", e.to_string());
             return (1, None);
         }
     };
@@ -613,7 +613,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
         Ok(x) => x,
         Err(e) => {
             println!("refused: {e}");
-            det.closure_failed = true;
+            det.lacks("each_listed_file", e.to_string());
             return (1, None);
         }
     };
@@ -625,7 +625,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
         return against_baseline(&prop, &profile, &baseline, snapshots, &policy_files, &candidate_files, &blocks, &mut early, gaps, det);
     }
     let Some(mut anchors) = find_anchors(&profile, &policy_files, &blocks, &mut early) else {
-        det.closure_failed = true;
+        det.lacks("kind_vocabulary_and_machine_block", "the claimed profile names no kind vocabulary, or the closure defines the machine block other than once");
         return (1, None);
     };
     anchors.proposed = candidate_files.iter().filter_map(|f| blocks.get(f).cloned()).collect();
@@ -648,7 +648,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
                     }
                 }
             }
-            det.closure_failed = true;
+            det.lacks("kind_vocabulary_and_machine_block", reasons.join("; "));
             return (1, None);
         }
     };
@@ -660,7 +660,7 @@ pub fn run(proposal: &Path, snapshots: Option<&Path>, det: &mut Determination) -
     if refused_policy > 0 || !profile_ok {
         let why = if refused_policy > 0 { format!("{refused_policy} closure artifacts refused") } else { format!("{profile} is not an admitted platform profile in the closure") };
         println!("\nclosure failure: {why}.");
-        det.closure_failed = true;
+        det.lacks(if refused_policy > 0 { "an_admitted_closure" } else { &profile }, why);
         println!("Construction refuses the whole proposal and judges no candidate (SM-4).");
         return (1, None);
     }
@@ -704,7 +704,7 @@ fn judge(prop: &Value, profile: &str, candidate_files: &[PathBuf], blocks: &Hash
             println!("  refused {b}");
         }
         if !broken.is_empty() {
-            det.closure_failed = true;
+            det.lacks("a_package_that_holds", broken.join("; "));
             refused += broken.len();
         }
     }
@@ -835,7 +835,9 @@ fn last_track(all: &Index, vocabulary: &str, named: usize) -> usize {
 fn against_baseline(prop: &Value, profile: &str, baseline: &str, snapshots: Option<&Path>, policy_files: &[PathBuf], candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, early: &mut Findings, gaps: Vec<String>, det: &mut Determination) -> (i32, Option<crate::seal::Admitted>) {
     let refuse = |det: &mut Determination, why: String| {
         println!("refused: {why}");
-        det.closure_failed = true;
+        // the record names no folder of this machine, so the same decision leaves the same record
+        let basis = snapshots.map_or(why.clone(), |d| why.replace(&d.display().to_string(), "the store"));
+        det.lacks(baseline, basis);
         (1, None)
     };
     let Some(dir) = snapshots else {

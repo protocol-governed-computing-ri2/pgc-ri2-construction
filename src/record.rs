@@ -22,7 +22,9 @@ pub struct Determination {
     pub rules: Vec<String>,
     /// Each violation, under the row that names it.
     pub violations: Vec<(String, String)>,
-    pub closure_failed: bool,
+    /// For a closure failure: the prerequisite that was missing, as one word, and why construction found
+    /// it missing (EN-8).
+    pub missing: Option<(String, String)>,
     started: Instant,
 }
 
@@ -35,16 +37,20 @@ impl Default for Determination {
             closure: Vec::new(),
             rules: Vec::new(),
             violations: Vec::new(),
-            closure_failed: false,
+            missing: None,
             started: Instant::now(),
         }
     }
 }
 
 impl Determination {
+    /// Say that the closure lacks `prerequisite`, and why.
+    pub fn lacks(&mut self, prerequisite: &str, basis: impl Into<String>) {
+        self.missing = Some((prerequisite.split_whitespace().collect::<Vec<_>>().join("_"), basis.into()));
+    }
 
     fn consequence(&self, code: i32) -> &'static str {
-        match (code, self.closure_failed) {
+        match (code, self.missing.is_some()) {
             (0, _) => "admitted",
             (_, true) => "refused_closure_failure",
             _ => "refused_by_rule",
@@ -68,7 +74,7 @@ impl Determination {
             results.push(map(vec![("rule", s(inv)), ("result", s(result)), ("violations", Value::List(found))]));
         }
         let closure = self.closure.iter().map(|(e, a)| map(vec![("element", s(e)), ("authority", s(a))])).collect();
-        let determinative = map(vec![
+        let mut determinative = vec![
             ("record_type", s("construction")),
             ("consequence", s(self.consequence(code))),
             ("governing_ref", s(&self.claimed)),
@@ -79,7 +85,11 @@ impl Determination {
             ("results", Value::List(results)),
             ("resulting_state", s(state)),
             ("captured_inputs", Value::List(Vec::new())),
-        ]);
+        ];
+        if let (Some((prerequisite, basis)), true) = (&self.missing, code != 0) {
+            determinative.push(("missing", map(vec![("prerequisite", s(prerequisite)), ("basis", s(basis))])));
+        }
+        let determinative = map(determinative);
         let observational = map(vec![
             ("occurred_at", s(&now_utc())),
             ("duration", s(&format!("{}ms", self.started.elapsed().as_millis()))),
