@@ -1,2 +1,5 @@
 /target
 .DS_Store
+# The package build puts the compiled programs here
+/python/pgc_ri2_construction/bin/
+__pycache__/
