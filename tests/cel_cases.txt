@@ -85,3 +85,16 @@ true	identity_namespace(id) == "web_contacts"	{id: "web_contacts::DBWF_REGISTER_
 true	identity_namespace(id) + "_domain_owner" == "web_contacts_domain_owner"	{id: "web_contacts::DPNP_WEB_CONTACTS"}
 false	identity_namespace(id) == "platform"	{id: "web_contacts::DBWF_REGISTER_CONTACT"}
 fault	identity_namespace(id) == "x"	{id: "no namespace here"}
+# readable() and names_in(): what an expression asks for, before anything evaluates it
+true	['artifacts(a)', 'as_list(a)', 'blank_inside(a)', 'count(a, b)', 'distinct(a)', 'duplicates(a)', 'flatten(a)', 'get(a, b)', 'identity_name(a)', 'identity_namespace(a)', 'join(a, b)', 'keys(a)', 'lookup(a, b, c, d)', 'matches(a, b)', 'names_in(a)', 'reachable(a, b)', 'readable(a)', 'references(a, b)', 'size(a)', 'sorted(a)', 'starts_with(a, b)', 'string(a)', 'upper(a)', 'values(a)', 'has(a.b)', 'a.all(x, x)', 'a.exists(x, x)', 'a.filter(x, x)', 'a.map(x, x)'].all(t, readable(t))	{}
+false	['artifacts(a, more)', 'as_list(a, more)', 'blank_inside(a, more)', 'count(a, b, more)', 'distinct(a, more)', 'duplicates(a, more)', 'flatten(a, more)', 'get(a, b, more)', 'identity_name(a, more)', 'identity_namespace(a, more)', 'join(a, b, more)', 'keys(a, more)', 'lookup(a, b, c, d, more)', 'matches(a, b, more)', 'names_in(a, more)', 'reachable(a, b, more)', 'readable(a, more)', 'references(a, b, more)', 'size(a, more)', 'sorted(a, more)', 'starts_with(a, b, more)', 'string(a, more)', 'upper(a, more)', 'values(a, more)', 'has(a.b, more)', 'a.all(x, x, more)', 'a.exists(x, x, more)', 'a.filter(x, x, more)', 'a.map(x, x, more)'].exists(t, readable(t))	{}
+true	readable('size(a) > 0 && !(b in ["x", c.d[0]]) || e ? {"k": -1} : null')	{}
+true	readable('a.matches("^[^@ ]+@[^@ ]+$") && a.matches(b)')	{}
+false	readable('a.matches("(x|y)")') || readable('b.exists(x, x.matches("[a-z"))')	{}
+false	['', 'a ==', 'a == 1)', 'a = 1', 'sum(a) > 0', 'size() > 0', 'has(a)', 'a.exists(1, true)', 'a.exists(true)', 'a == "open', 'a # b'].exists(t, readable(t))	{}
+fault	readable(a)	{a: 1}
+true	names_in('b.exists(x, x == a && c.all(b, b != x)) && size(d.e) > f[g]') == ['a', 'b', 'c', 'd', 'f', 'g']	{}
+true	names_in('x.exists(x, x == 1)') == ['x'] && size(names_in('1 == 1 ? "a" : null')) == 0	{}
+true	names_in('has(event.contact) ? event.contact.stage == "b" : [y, {z: w}] == n') == ['event', 'n', 'w', 'y', 'z']	{}
+fault	size(names_in('a ==')) == 0	{}
+fault	size(names_in(a)) == 0	{a: []}
