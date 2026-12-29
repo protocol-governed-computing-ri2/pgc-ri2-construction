@@ -104,10 +104,11 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         // again from the leaves at acceptance gives the same bytes (PJ-8)
         let entries: Vec<String> = decl(workflow, &["intent", "inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default();
         let inputs: Vec<Value> = entries.iter().map(|i| n.word(i)).collect();
-        let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
+        let steps_in = decl(workflow, &["ST"]).map(Value::list).unwrap_or(&[]);
+        let guards = decl(workflow, &["GD"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            // a step names a component contract, the condition evaluator or a state operation (D104), and
+            // a step names a transform or side effect, the condition evaluator or a state operation (D104), and
             // its own identity, a word, which is its address: `next` routes to it and an input names it (S6)
             let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
@@ -151,7 +152,8 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
             let handler = if state_id.is_some() {
                 let record_type = step.str_at(&["record_type"]).unwrap_or("");
-                let guard: Vec<Value> = step.get("guard").map(Value::list).unwrap_or(&[]).iter().map(|g| -> Result<Value, String> {
+                // the guard stands beside the steps, under the name of the step it guards
+                let guard: Vec<Value> = guards.iter().find(|g| g.get("step") == step.get("step")).and_then(|g| g.get("any_of")).map(Value::list).unwrap_or(&[]).iter().map(|g| -> Result<Value, String> {
                     let mut alt = Vec::new();
                     if let Some(c) = g.str_at(&["caller_is"]) { alt.push(("caller_is", s(c))); }
                     if let Some(f) = g.str_at(&["field"]) { alt.push(("field", n.word(f))); }
@@ -182,44 +184,35 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 }
                 map(vec![("check", Value::List(rules))])
             } else {
-                let realizing: Vec<_> = ["transform", "side_effect"].iter()
-                    .flat_map(|k| of_kind(k)).filter(|(_, b)| text(b, &["realizes"]) == contract_id).collect();
-                if realizing.len() > 1 {
-                    return Err(format!("{} components realize {contract_id}; the execution plan needs one", realizing.len()));
+                // a transform or a side effect: its own behavior names the door it uses, and its binding its component
+                let binding = one("domain_realization_binding", &["capability"], contract_id)?;
+                let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
+                // the fuel each run of the component earns (B1); a step without its binding yet earns none
+                let cost = |k: &str| binding.and_then(|(_, b)| decl(b, &[k]).cloned()).unwrap_or(Value::Int(0));
+                let mut h = vec![
+                    ("component", n.id(contract_id)?),
+                    ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
+                    ("module", s(&digest)),
+                    ("base", cost("base")),
+                    ("per_record", cost("per_record")),
+                    ("per_byte", cost("per_byte")),
+                ];
+                if kind(contract) == "side_effect" {
+                    let uses = decl(contract, &["BH", "uses"]).map(Value::strs).unwrap_or_default();
+                    let [door] = uses.as_slice() else {
+                        return Err(format!("{contract_id} uses {} doors; the execution plan links one", uses.len()));
+                    };
+                    let platform_binding = one("platform_realization_binding", &["capability"], door)?
+                        .ok_or_else(|| format!("{contract_id} uses {door}, and no platform realization binding names its component"))?;
+                    h.push(("effect", map(vec![("capability", n.id(door)?), ("module", s(text(platform_binding.1, &["component", "digest"])))])));
+                    h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
                 }
-                match realizing.first() {
-                    None => map(vec![("component", Value::Int(0))]),
-                    Some((component_id, component)) => {
-                        let binding = one("domain_realization_binding", &["capability"], component_id)?;
-                        let digest = binding.map(|(_, b)| text(b, &["component", "digest"]).to_string()).unwrap_or_default();
-                        // the fuel each run of the component earns (B1); a step without its binding yet earns none
-                        let cost = |k: &str| binding.and_then(|(_, b)| decl(b, &[k]).cloned()).unwrap_or(Value::Int(0));
-                        let mut h = vec![
-                            ("component", n.id(component_id)?),
-                            ("binding", match binding { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
-                            ("module", s(&digest)),
-                            ("base", cost("base")),
-                            ("per_record", cost("per_record")),
-                            ("per_byte", cost("per_byte")),
-                        ];
-                        if kind(component) == "side_effect" {
-                            let uses = decl(component, &["uses"]).map(Value::strs).unwrap_or_default();
-                            let [door] = uses.as_slice() else {
-                                return Err(format!("{component_id} uses {} doors; the execution plan links one", uses.len()));
-                            };
-                            let platform_binding = one("platform_realization_binding", &["capability"], door)?
-                                .ok_or_else(|| format!("{component_id} uses {door}, and no platform realization binding names its component"))?;
-                            h.push(("effect", map(vec![("capability", n.id(door)?), ("module", s(text(platform_binding.1, &["component", "digest"])))])));
-                            h.push(("place", match binding { Some((_, b)) => n.word(text(b, &["place"])), None => Value::Int(0) }));
-                        }
-                        map(h)
-                    }
-                }
+                map(h)
             };
             steps.push(map(vec![("step", step_word), ("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
         }
         let first = steps_in.first().and_then(|s| s.str_at(&["step"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
-        let classes: Vec<Value> = decl(workflow, &["outcomes"]).map(Value::list).unwrap_or(&[]).iter()
+        let classes: Vec<Value> = decl(workflow, &["TE"]).map(Value::list).unwrap_or(&[]).iter()
             .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect();
         workflows.push(map(vec![
             ("workflow", n.id(workflow_id)?),

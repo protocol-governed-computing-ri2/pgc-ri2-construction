@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::definitions::{follow, holds_field};
+use crate::definitions::follow;
 use crate::value::{repr, show, Map, Value};
 
 /// One way a value misfits its definition: (finding kind, path, detail).
@@ -18,7 +18,7 @@ pub struct Run<'a> {
     pub own: String,
     /// What each value type needs beside `holds`, from the definition language.
     pub needs: HashMap<String, Vec<String>>,
-    /// The field that names each type of fragment, by kind and type.
+    /// The path to the names inside each fragment, by kind and code.
     pub named_by: HashMap<(String, String), String>,
 }
 
@@ -204,23 +204,22 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
             }
             id.is_some()
         }
-        // a fragment's address: the identity of the artifact that holds it, `#`, its type, `/` and its name
+        // the identity of the artifact that holds the fragment, `#`, the fragment's code, `/` and a name inside it
         "fragment" => {
-            let typed = d.str_at(&["fragment"]).unwrap_or("");
-            let address = value.as_str().and_then(|s| s.split_once('#')).and_then(|(id, rest)| Some((id, rest.strip_prefix(typed)?.strip_prefix('/')?)))
+            let code = d.str_at(&["fragment"]).unwrap_or("");
+            let address = value.as_str().and_then(|s| s.split_once('#')).and_then(|(id, rest)| Some((id, rest.strip_prefix(code)?.strip_prefix('/')?)))
                 .filter(|(id, name)| is_identity(id) && is_word(name) && !name.contains(['#', '/']));
             if let Some((id, name)) = address {
                 if let Some(target) = resolve(id, d, path, run, found) {
                     let kind = target.str_at(&["envelope", "kind"]).unwrap_or("").to_string();
-                    let at = run.named_by.get(&(kind, typed.to_string())).map_or("", String::as_str);
+                    let at = run.named_by.get(&(kind, code.to_string())).map_or("", String::as_str);
                     if !target.get("declaration").map(|v| follow(v, at)).unwrap_or_default().iter().any(|n| n == name) {
-                        push(found, "unresolved", path, format!("{id} holds no {typed} {name}"));
+                        push(found, "unresolved", path, format!("{id} holds no {code}/{name}"));
                     }
                 }
             }
             address.is_some()
         }
-        "field_path" => value.as_str().is_some_and(|p| run.root.get("fields").and_then(Value::as_map).is_some_and(|f| holds_field(f, p))),
         "one_of" => d.get("values").is_some_and(|vs| vs.list().contains(value)),
         "fixed" => d.get("value") == Some(value),
         "list" => {

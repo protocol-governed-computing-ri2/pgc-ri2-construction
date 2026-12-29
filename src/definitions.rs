@@ -9,7 +9,8 @@
 //! it in place of each `trust_decision`.
 //!
 //! **A reference says how many sources may reach one target,** in `reached_by`. `miscounts` compares the
-//! counts with the artifacts of one composition, and with the members each aggregate declares.
+//! counts with the artifacts of one composition, with what stands beside what in the fragments of each
+//! artifact, and with the members each aggregate declares.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -92,7 +93,7 @@ pub fn language_of(vocab: &Value, admitted: &Index) -> Value {
 }
 
 /// Each reference field in a definition's fields, as (path, definition). A list adds nothing to the
-/// path, so `steps.contract` names the contract of each step.
+/// path, so `ST.contract` names what each step calls.
 fn references(fields: &Map, path: &str) -> Vec<(String, Value)> {
     fields.0.iter().flat_map(|(k, d)| refs(d, &if path.is_empty() { k.clone() } else { format!("{path}.{k}") })).collect()
 }
@@ -143,8 +144,9 @@ fn kinds_named(d: &Value) -> Vec<String> {
     }
 }
 
-/// Each artifact that the wrong number of others reach, and each aggregate with the wrong number of
-/// members, as (identity, detail). `judged` is the rank of the last track in the composition.
+/// Each artifact that the wrong number of others reach, each whose fragments stand in the wrong number,
+/// and each aggregate with the wrong number of members, as (identity, detail). `judged` is the rank of the
+/// last track in the composition.
 pub fn miscounts(admitted: &Index, vocab: &Value, judged: usize) -> Vec<(String, String)> {
     let (entries, defined) = (entries(vocab), registry(vocab));
     let mut of_kind: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
@@ -179,6 +181,23 @@ pub fn miscounts(admitted: &Index, vocab: &Value, judged: usize) -> Vec<(String,
                 if wrong(got.len(), limit) {
                     let names = if got.is_empty() { String::new() } else { format!(": {}", got.iter().map(|g| g.as_str()).collect::<Vec<_>>().join(", ")) };
                     out.push((t.clone(), format!("{} {kind} artifacts name it in {path}, and the kind definition asks for {}{names}", got.len(), words(limit))));
+                }
+            }
+        }
+        let table = defined.get(kind).and_then(|i| admitted.get(i)).and_then(|b| b.at(&["declaration", "fragments"])).map(Value::list).unwrap_or(&[]);
+        for f in table {
+            let (code, count) = (show(f.get("fragment")), show(f.get("count")));
+            let Some(beside) = f.str_at(&["for_each"]).and_then(|c| table.iter().find(|t| t.str_at(&["fragment"]) == Some(c))) else { continue };
+            for i in held(kind) {
+                let names = |t: &Value| follow(admitted.get(i).and_then(|b| b.get("declaration")).unwrap_or(&Value::Int(0)),
+                    &format!("{}.{}", show(t.get("fragment")), t.str_at(&["named_by"]).unwrap_or("")));
+                let (mine, theirs, other) = (names(f), names(beside), show(beside.get("fragment")));
+                let mut alone: Vec<String> = mine.iter().filter(|n| !theirs.contains(n)).map(|n| format!("{code}/{n} and no {other}/{n}")).collect();
+                if count == "exactly_one" {
+                    alone.extend(theirs.iter().filter(|n| !mine.contains(n)).map(|n| format!("{other}/{n} and no {code}/{n}")));
+                }
+                if !alone.is_empty() {
+                    out.push((i.clone(), format!("it holds {}, and the kind definition asks for {} {code} for each {other}", alone.join(", "), words(&count))));
                 }
             }
         }
