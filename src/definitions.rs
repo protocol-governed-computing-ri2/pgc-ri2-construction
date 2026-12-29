@@ -17,7 +17,7 @@ use crate::fields::{truthy, Index};
 use crate::value::{show, Map, Value};
 
 /// The order in which a governed unit's parts seal. A proposal is judged on the relations whose source
-/// sits in its own track or an earlier one: a workflow gets its grant set only in the binding part.
+/// sits in its own track or an earlier one: a component gets its realization only in the binding part.
 pub const WHOLE: usize = 2;
 const NO_TRACK: usize = 9;
 
@@ -108,7 +108,7 @@ fn refs(d: &Value, path: &str) -> Vec<(String, Value)> {
 }
 
 /// Every text a declaration holds at `path`, through every list on the way.
-fn follow(value: &Value, path: &str) -> Vec<String> {
+pub fn follow(value: &Value, path: &str) -> Vec<String> {
     match value {
         Value::List(l) => l.iter().flat_map(|v| follow(v, path)).collect(),
         Value::Str(t) if path.is_empty() => vec![t.clone()],
@@ -230,11 +230,12 @@ pub fn loose_members(vocab: &Value, admitted: &Index) -> Vec<String> {
                 continue;
             };
             // a relation that joins the member and the root says the count itself: the root takes one
-            // target or several, or `reached_by` counts the members that name one root
+            // target or several, or `reached_by` counts the members that name one root. A field inside a
+            // list, or inside a field that may be missing, occurs any number of times
             let to = kinds_named(&found);
             let reached = found.get("reached_by").map(|v| show(Some(v))).unwrap_or_else(|| "None".into());
             let says = if holder == root && to.contains(&kind) {
-                let one = truthy(found.get("required")) || (found.str_at(&["holds"]) == Some("list") && reached == "exactly_one");
+                let one = always(fields, path) && (truthy(found.get("required")) || (found.str_at(&["holds"]) == Some("list") && reached == "exactly_one"));
                 if one { "one".to_string() } else { "any".to_string() }
             } else if holder == kind && to.contains(&root) {
                 if reached == "exactly_one" { "one".to_string() } else { reached }
@@ -249,8 +250,15 @@ pub fn loose_members(vocab: &Value, admitted: &Index) -> Vec<String> {
     out
 }
 
+/// Whether each field on the way to `path` is there once: a required mapping, and no list.
+fn always(fields: &Map, path: &str) -> bool {
+    let Some((head, rest)) = path.split_once('.') else { return true };
+    fields.get(head).is_some_and(|d| d.str_at(&["holds"]) == Some("mapping") && truthy(d.get("required"))
+        && d.get("fields").and_then(Value::as_map).is_some_and(|f| always(f, rest)))
+}
+
 /// Whether a definition declares a field at `path`, a reference or not.
-fn holds_field(fields: &Map, path: &str) -> bool {
+pub fn holds_field(fields: &Map, path: &str) -> bool {
     let (head, rest) = path.split_once('.').unwrap_or((path, ""));
     let Some(d) = fields.get(head).filter(|d| d.as_map().is_some()) else { return false };
     if rest.is_empty() {

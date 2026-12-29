@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::definitions::{follow, holds_field};
 use crate::value::{repr, show, Map, Value};
 
 /// One way a value misfits its definition: (finding kind, path, detail).
@@ -17,6 +18,8 @@ pub struct Run<'a> {
     pub own: String,
     /// What each value type needs beside `holds`, from the definition language.
     pub needs: HashMap<String, Vec<String>>,
+    /// The field that names each type of fragment, by kind and type.
+    pub named_by: HashMap<(String, String), String>,
 }
 
 /// Admitted artifacts by identity, in admission order.
@@ -159,6 +162,30 @@ fn push(found: &mut Vec<Finding>, kind: &str, path: &str, detail: String) {
     found.push((kind.into(), path.into(), detail));
 }
 
+/// The admitted artifact `id` names, when it is of a kind `d` allows. Otherwise a finding says why, except
+/// for a target another member holds, which the federation's manifest resolves.
+fn resolve<'a>(id: &str, d: &Value, path: &str, run: &'a Run, found: &mut Vec<Finding>) -> Option<&'a Value> {
+    let want: Vec<String> = match d.get("to_kind") {
+        Some(Value::List(l)) => l.iter().map(|v| show(Some(v))).collect(),
+        Some(v) => vec![show(Some(v))],
+        None => vec!["any".into()],
+    };
+    let ns = id.split("::").next().unwrap_or("");
+    let Some(target) = run.artifacts.get(id) else {
+        if truthy(d.get("crosses")) && ns != run.own && ns != "platform" {
+            return None;
+        }
+        push(found, "unresolved", path, if run.candidates.contains(id) { format!("{id} was refused, so the index leaves it out") } else { format!("{id} matches no identity") });
+        return None;
+    };
+    let tk = target.str_at(&["envelope", "kind"]).unwrap_or("");
+    if want.iter().any(|w| w == "any" || w == tk) {
+        return Some(target);
+    }
+    push(found, "misfit", path, format!("{id} is a {tk}, not a {}", want.join(" or ")));
+    None
+}
+
 pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Finding>) {
     let h = d.get("holds").and_then(Value::as_str).unwrap_or("None");
     let ok = match h {
@@ -171,31 +198,29 @@ pub fn fits(value: &Value, d: &Value, path: &str, run: &Run, found: &mut Vec<Fin
         "digest" => value.as_str().is_some_and(is_digest),
         "requirement_id" => value.as_str().is_some_and(is_requirement),
         "reference" => {
-            let ok = value.as_str().is_some_and(is_identity);
-            if let (true, Some(id)) = (ok, value.as_str()) {
-                let want: Vec<String> = match d.get("to_kind") {
-                    Some(Value::List(l)) => l.iter().map(|v| show(Some(v))).collect(),
-                    Some(v) => vec![show(Some(v))],
-                    None => vec!["any".into()],
-                };
-                let ns = id.split("::").next().unwrap_or("");
-                match run.artifacts.get(id) {
-                    // another member holds it, and the manifest resolves it
-                    None if truthy(d.get("crosses")) && ns != run.own && ns != "platform" => {}
-                    None if run.candidates.contains(id) => {
-                        push(found, "unresolved", path, format!("{id} was refused, so the index leaves it out"))
-                    }
-                    None => push(found, "unresolved", path, format!("{id} matches no identity")),
-                    Some(t) => {
-                        let tk = t.str_at(&["envelope", "kind"]).unwrap_or("");
-                        if !want.iter().any(|w| w == "any" || w == tk) {
-                            push(found, "misfit", path, format!("{id} is a {tk}, not a {}", want.join(" or ")));
-                        }
+            let id = value.as_str().filter(|s| is_identity(s));
+            if let Some(id) = id {
+                resolve(id, d, path, run, found);
+            }
+            id.is_some()
+        }
+        // a fragment's address: the identity of the artifact that holds it, `#`, its type, `/` and its name
+        "fragment" => {
+            let typed = d.str_at(&["fragment"]).unwrap_or("");
+            let address = value.as_str().and_then(|s| s.split_once('#')).and_then(|(id, rest)| Some((id, rest.strip_prefix(typed)?.strip_prefix('/')?)))
+                .filter(|(id, name)| is_identity(id) && is_word(name) && !name.contains(['#', '/']));
+            if let Some((id, name)) = address {
+                if let Some(target) = resolve(id, d, path, run, found) {
+                    let kind = target.str_at(&["envelope", "kind"]).unwrap_or("").to_string();
+                    let at = run.named_by.get(&(kind, typed.to_string())).map_or("", String::as_str);
+                    if !target.get("declaration").map(|v| follow(v, at)).unwrap_or_default().iter().any(|n| n == name) {
+                        push(found, "unresolved", path, format!("{id} holds no {typed} {name}"));
                     }
                 }
             }
-            ok
+            address.is_some()
         }
+        "field_path" => value.as_str().is_some_and(|p| run.root.get("fields").and_then(Value::as_map).is_some_and(|f| holds_field(f, p))),
         "one_of" => d.get("values").is_some_and(|vs| vs.list().contains(value)),
         "fixed" => d.get("value") == Some(value),
         "list" => {

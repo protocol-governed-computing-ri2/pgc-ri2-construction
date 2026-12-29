@@ -6,8 +6,8 @@
 //! address, keeps component digests as written, and writes `0` for none. The builder runs twice: once
 //! to collect the words, once to write the plan with their addresses.
 //!
-//! Each operation lists the actors declared in its namespace, for the interaction boundary. A side
-//! effect's import links to the one platform capability that declares it `serves` that import. The
+//! Each workflow is one operation, which lists the actors declared in its namespace, for the interaction
+//! boundary. A side effect's import links to the one platform capability that declares it `serves` that import. The
 //! plan names the debug log and how many lines it keeps, so the runtime finds it without a scan.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +61,14 @@ fn text<'a>(b: &'a Value, path: &[&str]) -> &'a str {
     decl(b, path).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The outcomes one route of a step takes: one, or several that lead to one place.
+pub fn outcomes_of(route: &Value) -> Vec<&str> {
+    match route.get("outcome") {
+        Some(Value::List(_)) => route.get("outcome").map(Value::strs).unwrap_or_default(),
+        one => one.and_then(Value::as_str).into_iter().collect(),
+    }
+}
+
 /// Build the plan once. `live` holds the artifacts in force, by identity.
 fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, String> {
     let of_kind = |k: &str| live.iter().filter(move |(_, b)| kind(b) == k).map(|(i, b)| (*i, *b)).collect::<Vec<_>>();
@@ -72,26 +80,20 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             _ => Err(format!("{} {k} artifacts have {} {value}; the execution plan needs one", found.len(), field.join("."))),
         }
     };
+    // the actors the platform can identify: none before the domain's binding seals
+    let known: BTreeSet<String> = of_kind("domain_identification").iter().map(|(_, b)| text(b, &["identifies"]).to_string()).collect();
     let mut operations = Vec::new();
-    for (ingress_id, _) in of_kind("ingress") {
-        let ns = ingress_id.split("::").next().unwrap_or("");
-        let actors: Vec<Value> = of_kind("actor").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::")))
-            .map(|(i, _)| n.id(i)).collect::<Result<_, _>>()?;
-        let workflow = one("atomic_workflow", &["ingress"], ingress_id)?;
-        let egress = workflow.map(|(_, w)| text(w, &["egress"])).filter(|e| live.contains_key(&e.to_string()));
-        // the operation's public name. Its egress holds it whether or not a caller may command the
-        // workflow, so a workflow that only a request, a reply, an event or time starts has one too
-        let public = egress.and_then(|e| live.get(&e.to_string())).map(|e| text(e, &["operation_identity"])).unwrap_or("");
-        // the workflow's grant set holds every grant that lets it start; before the binding
-        // seals the plan names none, and execution starts no run (T3)
-        let security = match workflow { Some((w, _)) => one("grant_set", &["workflow"], w)?, None => None };
+    for (workflow_id, workflow) in of_kind("atomic_workflow") {
+        let ns = workflow_id.split("::").next().unwrap_or("");
+        let own: Vec<&String> = of_kind("actor").into_iter().map(|(i, _)| i).filter(|i| i.starts_with(&format!("{ns}::"))).collect();
+        // the workflow's own start paths admit a run. Until the binding identifies every actor of the
+        // domain, the plan names nothing that admits one, and execution starts no run
+        let bound = !own.is_empty() && own.iter().all(|i| known.contains(*i));
         operations.push(map(vec![
-            ("operation", n.word(public)),
-            ("ingress", n.id(ingress_id)?),
-            ("egress", match egress { Some(e) => n.id(e)?, None => Value::Int(0) }),
-            ("workflow", match workflow { Some((w, _)) => n.id(w)?, None => Value::Int(0) }),
-            ("security", match security { Some((b, _)) => n.id(b)?, None => Value::Int(0) }),
-            ("actors", Value::List(actors)),
+            ("operation", n.word(text(workflow, &["operation_identity"]))),
+            ("workflow", n.id(workflow_id)?),
+            ("security", if bound { n.id(workflow_id)? } else { Value::Int(0) }),
+            ("actors", Value::List(own.iter().map(|i| n.id(i)).collect::<Result<_, _>>()?)),
         ]));
     }
     let mut workflows = Vec::new();
@@ -100,17 +102,18 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
         let ns = workflow_id.split("::").next().unwrap_or("");
         // the intent's inputs in sorted order, as its canonical leaf holds them, so a plan derived
         // again from the leaves at acceptance gives the same bytes (PJ-8)
-        let inputs: Vec<Value> = decl(workflow, &["intent", "inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default()
-            .iter().map(|i| n.word(i)).collect();
+        let entries: Vec<String> = decl(workflow, &["intent", "inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default();
+        let inputs: Vec<Value> = entries.iter().map(|i| n.word(i)).collect();
         let steps_in = decl(workflow, &["steps"]).map(Value::list).unwrap_or(&[]);
         let mut steps = Vec::new();
         for step in steps_in {
-            // a step names a component contract, or a state operation (D104), and its own
-            // identity, a word, which is its address: `next` routes to it and an input names it (S6)
+            // a step names a component contract, the condition evaluator or a state operation (D104), and
+            // its own identity, a word, which is its address: `next` routes to it and an input names it (S6)
             let step_word = n.word(step.str_at(&["step"]).ok_or_else(|| format!("a step of {workflow_id} names no step identity"))?);
             let state_id = step.str_at(&["state"]);
             let ask_id = step.str_at(&["ask"]);
-            let contract_id = step.str_at(&["contract"]).or(state_id).unwrap_or("");
+            let checks = step.str_at(&["check"]);
+            let contract_id = step.str_at(&["contract"]).or(checks).or(state_id).unwrap_or("");
             let step_inputs: Vec<Value> = step.get("inputs").map(Value::list).unwrap_or(&[]).iter().map(|i| -> Result<Value, String> {
                 let from = i.str_at(&["from"]).unwrap_or("");
                 Ok(map(vec![
@@ -119,13 +122,23 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     ("field", n.word(i.str_at(&["field"]).unwrap_or(""))),
                 ]))
             }).collect::<Result<_, _>>()?;
-            let on: Vec<Value> = step.get("on").map(Value::list).unwrap_or(&[]).iter().map(|o| -> Result<Value, String> {
-                let outcome = n.word(o.str_at(&["outcome"]).unwrap_or(""));
-                Ok(match o.get("next") {
-                    Some(Value::Str(next)) => map(vec![("outcome", outcome), ("next", n.word(next))]),
-                    other => map(vec![("outcome", outcome), ("end", n.word(other.and_then(|v| v.str_at(&["end"])).unwrap_or("")))]),
-                })
-            }).collect::<Result<_, _>>()?;
+            // a check reads the whole request, so its step names no inputs and the plan lists each one
+            let step_inputs = if checks.is_some() {
+                entries.iter().map(|i| map(vec![("input", n.word(i)), ("from", Value::Int(0)), ("field", n.word(i))])).collect()
+            } else {
+                step_inputs
+            };
+            // a route may list several outcomes that lead to one place; the plan gives each its own row
+            let mut on: Vec<Value> = Vec::new();
+            for o in step.get("on").map(Value::list).unwrap_or(&[]) {
+                for outcome in outcomes_of(o) {
+                    let outcome = n.word(outcome);
+                    on.push(match o.get("next") {
+                        Some(Value::Str(next)) => map(vec![("outcome", outcome), ("next", n.word(next))]),
+                        other => map(vec![("outcome", outcome), ("end", n.word(other.and_then(|v| v.str_at(&["end"])).unwrap_or("")))]),
+                    });
+                }
+            }
             // an ask step names another member's interactive service, which this snapshot does not
             // hold: the plan keeps its identity as text, and the reply fields the run uses (S11)
             if let Some(ask) = ask_id {
@@ -136,7 +149,6 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                 continue;
             }
             let contract = live.get(&contract_id.to_string()).ok_or_else(|| format!("{workflow_id} names {contract_id}, which the snapshot does not hold in force"))?;
-            let checks = text(contract, &["form"]) == "check";
             let handler = if state_id.is_some() {
                 let record_type = step.str_at(&["record_type"]).unwrap_or("");
                 let guard: Vec<Value> = step.get("guard").map(Value::list).unwrap_or(&[]).iter().map(|g| -> Result<Value, String> {
@@ -159,7 +171,7 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     ("states", Value::List(step.get("states").map(Value::strs).unwrap_or_default().into_iter().map(|f| n.word(f)).collect())),
                     ("when_none", step.str_at(&["when_none"]).map(|w| n.word(w)).unwrap_or(Value::Int(0))),
                 ])
-            } else if checks {
+            } else if checks.is_some() {
                 let mut rules = Vec::new();
                 for (c_id, c) in of_kind("domain_constitution").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::"))) {
                     for cond in decl(c, &["conditions"]).map(Value::list).unwrap_or(&[]) {
@@ -207,11 +219,8 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             steps.push(map(vec![("step", step_word), ("contract", n.id(contract_id)?), ("inputs", Value::List(step_inputs)), ("on", Value::List(on)), ("handler", handler)]));
         }
         let first = steps_in.first().and_then(|s| s.str_at(&["step"])).ok_or_else(|| format!("{workflow_id} has no step"))?;
-        let classes: Vec<Value> = match live.get(&text(workflow, &["egress"]).to_string()) {
-            Some(e) => decl(e, &["result_classes"]).map(Value::list).unwrap_or(&[]).iter()
-                .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect(),
-            None => Vec::new(),
-        };
+        let classes: Vec<Value> = decl(workflow, &["outcomes"]).map(Value::list).unwrap_or(&[]).iter()
+            .map(|c| map(vec![("outcome", n.word(c.str_at(&["outcome"]).unwrap_or(""))), ("class", n.word(c.str_at(&["result_class"]).unwrap_or("")))])).collect();
         workflows.push(map(vec![
             ("workflow", n.id(workflow_id)?),
             ("inputs", Value::List(inputs)),
