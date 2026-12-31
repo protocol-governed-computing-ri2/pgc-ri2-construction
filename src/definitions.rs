@@ -9,7 +9,8 @@
 //! it in place of each `trust_decision`.
 //!
 //! **A reference says how many sources may reach one target,** in `reached_by`. `miscounts` compares the
-//! counts with the artifacts of one composition, and with the members each aggregate declares.
+//! counts with the artifacts of one composition, with what stands beside what in the fragments of each
+//! artifact, and with the members each aggregate declares.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,7 +18,7 @@ use crate::fields::{truthy, Index};
 use crate::value::{show, Map, Value};
 
 /// The order in which a governed unit's parts seal. A proposal is judged on the relations whose source
-/// sits in its own track or an earlier one: a workflow gets its grant set only in the binding part.
+/// sits in its own track or an earlier one: a component gets its realization only in the binding part.
 pub const WHOLE: usize = 2;
 const NO_TRACK: usize = 9;
 
@@ -92,7 +93,7 @@ pub fn language_of(vocab: &Value, admitted: &Index) -> Value {
 }
 
 /// Each reference field in a definition's fields, as (path, definition). A list adds nothing to the
-/// path, so `steps.contract` names the contract of each step.
+/// path, so `ST.contract` names what each step calls.
 fn references(fields: &Map, path: &str) -> Vec<(String, Value)> {
     fields.0.iter().flat_map(|(k, d)| refs(d, &if path.is_empty() { k.clone() } else { format!("{path}.{k}") })).collect()
 }
@@ -108,7 +109,7 @@ fn refs(d: &Value, path: &str) -> Vec<(String, Value)> {
 }
 
 /// Every text a declaration holds at `path`, through every list on the way.
-fn follow(value: &Value, path: &str) -> Vec<String> {
+pub fn follow(value: &Value, path: &str) -> Vec<String> {
     match value {
         Value::List(l) => l.iter().flat_map(|v| follow(v, path)).collect(),
         Value::Str(t) if path.is_empty() => vec![t.clone()],
@@ -143,8 +144,9 @@ fn kinds_named(d: &Value) -> Vec<String> {
     }
 }
 
-/// Each artifact that the wrong number of others reach, and each aggregate with the wrong number of
-/// members, as (identity, detail). `judged` is the rank of the last track in the composition.
+/// Each artifact that the wrong number of others reach, each whose fragments stand in the wrong number,
+/// and each aggregate with the wrong number of members, as (identity, detail). `judged` is the rank of the
+/// last track in the composition.
 pub fn miscounts(admitted: &Index, vocab: &Value, judged: usize) -> Vec<(String, String)> {
     let (entries, defined) = (entries(vocab), registry(vocab));
     let mut of_kind: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
@@ -179,6 +181,23 @@ pub fn miscounts(admitted: &Index, vocab: &Value, judged: usize) -> Vec<(String,
                 if wrong(got.len(), limit) {
                     let names = if got.is_empty() { String::new() } else { format!(": {}", got.iter().map(|g| g.as_str()).collect::<Vec<_>>().join(", ")) };
                     out.push((t.clone(), format!("{} {kind} artifacts name it in {path}, and the kind definition asks for {}{names}", got.len(), words(limit))));
+                }
+            }
+        }
+        let table = defined.get(kind).and_then(|i| admitted.get(i)).and_then(|b| b.at(&["declaration", "fragments"])).map(Value::list).unwrap_or(&[]);
+        for f in table {
+            let (code, count) = (show(f.get("fragment")), show(f.get("count")));
+            let Some(beside) = f.str_at(&["for_each"]).and_then(|c| table.iter().find(|t| t.str_at(&["fragment"]) == Some(c))) else { continue };
+            for i in held(kind) {
+                let names = |t: &Value| follow(admitted.get(i).and_then(|b| b.get("declaration")).unwrap_or(&Value::Int(0)),
+                    &format!("{}.{}", show(t.get("fragment")), t.str_at(&["named_by"]).unwrap_or("")));
+                let (mine, theirs, other) = (names(f), names(beside), show(beside.get("fragment")));
+                let mut alone: Vec<String> = mine.iter().filter(|n| !theirs.contains(n)).map(|n| format!("{code}/{n} and no {other}/{n}")).collect();
+                if count == "exactly_one" {
+                    alone.extend(theirs.iter().filter(|n| !mine.contains(n)).map(|n| format!("{other}/{n} and no {code}/{n}")));
+                }
+                if !alone.is_empty() {
+                    out.push((i.clone(), format!("it holds {}, and the kind definition asks for {} {code} for each {other}", alone.join(", "), words(&count))));
                 }
             }
         }
@@ -230,11 +249,12 @@ pub fn loose_members(vocab: &Value, admitted: &Index) -> Vec<String> {
                 continue;
             };
             // a relation that joins the member and the root says the count itself: the root takes one
-            // target or several, or `reached_by` counts the members that name one root
+            // target or several, or `reached_by` counts the members that name one root. A field inside a
+            // list, or inside a field that may be missing, occurs any number of times
             let to = kinds_named(&found);
             let reached = found.get("reached_by").map(|v| show(Some(v))).unwrap_or_else(|| "None".into());
             let says = if holder == root && to.contains(&kind) {
-                let one = truthy(found.get("required")) || (found.str_at(&["holds"]) == Some("list") && reached == "exactly_one");
+                let one = always(fields, path) && (truthy(found.get("required")) || (found.str_at(&["holds"]) == Some("list") && reached == "exactly_one"));
                 if one { "one".to_string() } else { "any".to_string() }
             } else if holder == kind && to.contains(&root) {
                 if reached == "exactly_one" { "one".to_string() } else { reached }
@@ -249,8 +269,15 @@ pub fn loose_members(vocab: &Value, admitted: &Index) -> Vec<String> {
     out
 }
 
+/// Whether each field on the way to `path` is there once: a required mapping, and no list.
+fn always(fields: &Map, path: &str) -> bool {
+    let Some((head, rest)) = path.split_once('.') else { return true };
+    fields.get(head).is_some_and(|d| d.str_at(&["holds"]) == Some("mapping") && truthy(d.get("required"))
+        && d.get("fields").and_then(Value::as_map).is_some_and(|f| always(f, rest)))
+}
+
 /// Whether a definition declares a field at `path`, a reference or not.
-fn holds_field(fields: &Map, path: &str) -> bool {
+pub fn holds_field(fields: &Map, path: &str) -> bool {
     let (head, rest) = path.split_once('.').unwrap_or((path, ""));
     let Some(d) = fields.get(head).filter(|d| d.as_map().is_some()) else { return false };
     if rest.is_empty() {

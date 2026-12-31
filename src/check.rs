@@ -243,8 +243,10 @@ fn check_round(group: &[(PathBuf, Value)], admitted: &Index, candidates: &HashSe
     let trust = language.get("trust_decision").cloned().unwrap_or(Value::Map(Map::default()));
     let needs: HashMap<String, Vec<String>> = language.get("field_language").map(Value::list).unwrap_or(&[]).iter()
         .map(|e| (show(e.get("holds")), e.get("needs").map(Value::strs).unwrap_or_default().into_iter().map(String::from).collect())).collect();
+    let named_by: HashMap<(String, String), String> = registry.iter().filter_map(|(k, i)| Some((k, admitted.get(i)?.at(&["declaration", "fragments"])?)))
+        .flat_map(|(k, l)| l.list().iter().map(move |e| ((k.clone(), show(e.get("fragment"))), format!("{}.{}", show(e.get("fragment")), e.str_at(&["named_by"]).unwrap_or(""))))).collect();
     let carries_domain_behavior = a.proposed.iter().any(|c| lane_of.get(&show(c.at(&["envelope", "kind"]))).is_some_and(|l| l == "domain_behavior" || l == "domain_binding"));
-    let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()), own: String::new(), needs };
+    let mut run = Run { artifacts: admitted, candidates, kinds: &kinds, root: Value::Map(Map::default()), own: String::new(), needs, named_by };
     let mut refusals = Findings::new();
     let block_rules = conditions::conditions_in(admitted, "block").unwrap_or_else(|e| fault(e));
     let ctx = conditions::context(admitted, &a.vocabulary, &a.profile, &a.proposed, a.proposer.as_deref(), a.judged);
@@ -1047,13 +1049,9 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F6: member {domain} does not accept {federation}: its sealed profile names no such federation"));
         }
     }
-    // each path of a member that takes an event another member publishes
+    // each start path of a member that takes an event another member publishes
     let paths_of = |index: &crate::fields::Index, ns: &str| -> Vec<Value> {
-        let own = format!("{ns}::");
-        index.iter().filter(|(id, b)| id.starts_with(&own) && kind_of(b) == "ingress")
-            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("event").cloned()).collect::<Vec<_>>())
-            .filter(|e| !show(e.get("event")).starts_with(&own))
-            .collect()
+        starts_of(index, ns).into_iter().filter_map(|(_, p)| p.get("event").cloned()).filter(|e| !show(e.get("event")).starts_with(&format!("{ns}::"))).collect()
     };
     let subs: Vec<(String, String, String)> = manifest.at(&["declaration", "subscriptions"]).map(Value::list).unwrap_or(&[]).iter()
         .map(|x| (show(x.get("publisher")), show(x.get("event")), show(x.get("subscriber")))).collect();
@@ -1062,7 +1060,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F3: the subscription to {event} names {publisher} and {subscriber}, and the manifest lists no such member"));
             continue;
         };
-        let Some(ev) = p.get(event).filter(|e| event.starts_with(&format!("{publisher}::")) && e.at(&["declaration", "published"]) == Some(&Value::Bool(true))) else {
+        let Some(ev) = event_at(p, event).filter(|e| event.starts_with(&format!("{publisher}::")) && e.get("published") == Some(&Value::Bool(true))) else {
             found.push(format!("F3: {subscriber} subscribes to {event}, which {publisher}'s seal does not publish"));
             continue;
         };
@@ -1073,7 +1071,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         for path in &takes {
             for i in path.get("inputs").map(Value::list).unwrap_or(&[]) {
                 let Some(carried) = i.get("carried").and_then(Value::as_str) else { continue };
-                let carries = ev.at(&["declaration", "carries", carried]);
+                let carries = ev.at(&["carries", carried]);
                 let field_ok = match i.get("field").and_then(Value::as_str) {
                     None => true,
                     Some(f) => carries.and_then(|c| c.get("with")).map(Value::list).unwrap_or(&[]).iter().any(|w| w.as_str() == Some(f)),
@@ -1099,8 +1097,8 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         let signs_in = known_by(index, ns).into_iter().filter_map(|b| b.at(&["declaration", "signs_in_through"]).map(|c| show(Some(c)))).collect::<Vec<_>>();
         index.iter().filter(|(id, b)| id.starts_with(&format!("{ns}::")) && kind_of(b) == "atomic_workflow")
             .flat_map(|(_, b)| {
-                let requests = b.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")));
-                let asks = b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)));
+                let requests = b.at(&["declaration", "RQ"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")));
+                let asks = b.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)));
                 requests.chain(asks).collect::<Vec<_>>()
             })
             .chain(signs_in)
@@ -1125,9 +1123,7 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and the seal of {provider} holds no such service contract"));
             continue;
         }
-        let serves = p.iter().filter(|(id, b)| id.starts_with(&format!("{provider}::")) && kind_of(b) == "ingress")
-            .flat_map(|(_, b)| b.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).to_vec())
-            .any(|path| path.at(&["service", "contract"]).map(|v| show(Some(v))) == Some(contract.clone()));
+        let serves = starts_of(p, &provider).iter().any(|(_, path)| path.str_at(&["service", "contract"]) == Some(contract.as_str()));
         if !serves {
             found.push(format!("F7: the manifest lets {caller} ask {contract}, and no service path in the seal of {provider} takes it"));
         }
@@ -1137,9 +1133,9 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
         found.extend(sign_in_claims(c, caller, p, &provider, contract));
         // a step that waits for the answer has a route for every answer the contract gives (S12)
         for step in c.iter().filter(|(id, b)| id.starts_with(&format!("{caller}::")) && kind_of(b) == "atomic_workflow")
-            .flat_map(|(_, b)| b.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[])).filter(|st| st.str_at(&["ask"]) == Some(contract.as_str())) {
-            let routed: Vec<String> = step.get("on").map(Value::list).unwrap_or(&[]).iter().map(|o| show(o.get("outcome"))).collect();
-            for reply in p.get(contract).and_then(|s| s.at(&["declaration", "replies"])).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("outcome"))).filter(|r| !routed.contains(r)) {
+            .flat_map(|(_, b)| b.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[])).filter(|st| st.str_at(&["ask"]) == Some(contract.as_str())) {
+            let routed: Vec<&str> = step.get("on").map(Value::list).unwrap_or(&[]).iter().flat_map(crate::plan::outcomes_of).collect();
+            for reply in p.get(contract).and_then(|s| s.at(&["declaration", "replies"])).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("outcome"))).filter(|r| !routed.contains(&r.as_str())) {
                 found.push(format!("F7: a step of {caller} asks {contract}, and routes no reply {reply}"));
             }
         }
@@ -1157,23 +1153,41 @@ fn federation_subscriptions(manifest: &Value, store: &Path) -> Vec<String> {
     found
 }
 
+/// Each start path of a domain's workflows, beside the workflow that holds it.
+fn starts_of<'a>(index: &'a Index, ns: &str) -> Vec<(&'a Value, &'a Value)> {
+    let own = format!("{ns}::");
+    index.iter().filter(|(id, b)| id.starts_with(&own) && kind_of(b) == "atomic_workflow")
+        .flat_map(|(_, w)| w.at(&["declaration", "TI"]).map(Value::list).unwrap_or(&[]).iter().map(move |p| (w, p))).collect()
+}
+
+/// The address of the event a workflow announces: the workflow's identity, `#EV/` and the event's name.
+fn event_of(id: &str, workflow: &Value) -> Option<String> {
+    workflow.str_at(&["declaration", "EV", "event"]).map(|e| format!("{id}#EV/{e}"))
+}
+
+/// The event an address names, as its workflow declares it.
+fn event_at<'a>(index: &'a Index, address: &str) -> Option<&'a Value> {
+    let id = address.split('#').next()?;
+    let workflow = index.get(id)?;
+    (event_of(id, workflow)? == address).then(|| workflow.at(&["declaration", "EV"]))?
+}
+
 /// W3 across members: no workflow starts itself again through events, requests and replies alone. Each
 /// member's own seal has passed the rule inside one domain, so a circle here crosses members. A
 /// deadline or a person ends the walk, since neither starts by itself.
 fn circles(members: &HashMap<String, Index>) -> Vec<String> {
-    let texts = |v: Option<&Value>| -> Vec<String> { v.map(Value::list).unwrap_or(&[]).iter().map(|x| show(Some(x))).collect() };
-    let mut flows: Vec<(String, Vec<String>, Vec<String>, Vec<Value>)> = Vec::new();
+    let mut flows: Vec<(String, Option<String>, Vec<String>, Vec<Value>)> = Vec::new();
     for (domain, index) in members {
         for (id, w) in index.iter().filter(|(id, b)| id.starts_with(&format!("{domain}::")) && kind_of(b) == "atomic_workflow") {
-            let asks = w.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")))
-                .chain(w.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)))).collect();
-            let paths = w.str_at(&["declaration", "ingress"]).and_then(|i| index.get(i)).and_then(|i| i.at(&["declaration", "paths"])).map(Value::list).unwrap_or(&[]).to_vec();
-            flows.push((id.clone(), texts(w.at(&["declaration", "announces"])), asks, paths));
+            let asks = w.at(&["declaration", "RQ"]).map(Value::list).unwrap_or(&[]).iter().map(|r| show(r.get("contract")))
+                .chain(w.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|st| st.get("ask")).map(|a| show(Some(a)))).collect();
+            let paths = w.at(&["declaration", "TI"]).map(Value::list).unwrap_or(&[]).to_vec();
+            flows.push((id.clone(), event_of(id, w), asks, paths));
         }
     }
-    let starts = |a: &(String, Vec<String>, Vec<String>, Vec<Value>), b: &(String, Vec<String>, Vec<String>, Vec<Value>)| b.3.iter().any(|p| {
+    let starts = |a: &(String, Option<String>, Vec<String>, Vec<Value>), b: &(String, Option<String>, Vec<String>, Vec<Value>)| b.3.iter().any(|p| {
         let of = |trigger: &str, field: &str| p.str_at(&[trigger, field]).map(String::from);
-        of("event", "event").is_some_and(|e| a.1.contains(&e)) || of("service", "contract").is_some_and(|c| a.2.contains(&c))
+        of("event", "event").is_some_and(|e| a.1.as_ref() == Some(&e)) || of("service", "contract").is_some_and(|c| a.2.contains(&c))
             || of("reply", "contract").is_some_and(|c| a.3.iter().any(|q| q.str_at(&["service", "contract"]) == Some(c.as_str())))
     });
     let next: Vec<Vec<usize>> = flows.iter().map(|a| (0..flows.len()).filter(|&j| starts(a, &flows[j])).collect()).collect();
@@ -1246,17 +1260,15 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
                 say(&duty, format!("it starts at {starter}, which the manifest lists as no member"));
                 continue;
             };
-            if own.get(&event).is_none() {
+            if event_at(own, &event).is_none() {
                 say(&duty, format!("it starts on {event}, which the seal of {starter} does not hold"));
             }
             let actor = format!("{starter}::DBAC_{}", show(d.get("answers")).to_uppercase());
             if own.get(&actor).is_none() {
                 say(&duty, format!("{actor} answers for a missing reply, and the seal of {starter} declares no such actor"));
             }
-            // each start path of the starting member, beside the workflow whose ingress holds it
-            let paths: Vec<(&Value, Value)> = own.iter().filter(|(id, b)| id.starts_with(&format!("{starter}::")) && kind_of(b) == "atomic_workflow")
-                .flat_map(|(_, w)| own.get(&show(w.at(&["declaration", "ingress"]))).and_then(|i| i.at(&["declaration", "paths"])).map(Value::list).unwrap_or(&[])
-                    .iter().map(move |p| (w, p.clone())).collect::<Vec<_>>()).collect();
+            // each start path of the starting member, beside the workflow that holds it
+            let paths = starts_of(own, &starter);
             let within = d.get("within").and_then(|v| if let Value::Int(n) = v { Some(*n) } else { None }).unwrap_or(0);
             for b in d.get("binds").map(Value::list).unwrap_or(&[]) {
                 let (member, contract, owes) = (show(b.get("member")), show(b.get("contract")), show(b.get("owes")));
@@ -1274,7 +1286,7 @@ fn federation_duties(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Valu
                 }
                 // the records the asking workflows wait on: what each request to this member is about
                 let about: Vec<String> = paths.iter().filter(|(_, p)| show(p.at(&["event", "event"])) == event)
-                    .flat_map(|(w, _)| w.at(&["declaration", "requests"]).map(Value::list).unwrap_or(&[]).iter())
+                    .flat_map(|(w, _)| w.at(&["declaration", "RQ"]).map(Value::list).unwrap_or(&[]).iter())
                     .filter(|r| show(r.get("contract")) == contract).map(|r| show(r.get("about"))).collect();
                 if about.is_empty() {
                     say(&duty, format!("no workflow of {starter} hears {event} and requests {contract}"));
@@ -1364,7 +1376,7 @@ fn kept_records(candidate_files: &[PathBuf], blocks: &HashMap<PathBuf, Value>, b
 
 /// How a record type breaks the records stored under the release before it, or nothing. A stored record
 /// holds a value of each old field's type, stands in one of the states it can rest in, and lies in its
-/// subdomain's database under the identity and the owner it was created with. The platform's own
+/// subdomain's store under the identity and the owner it was created with. The platform's own
 /// migration gives a new optional field its empty value, and makes no other change to a record.
 fn breaks_stored(new: &Value, before: &Index) -> Vec<String> {
     let id = ident(Some(new)).unwrap_or("").to_string();
@@ -1432,7 +1444,7 @@ fn rests(old: &Value, id: &str, state: &str, before: &Index) -> bool {
     let starts = old.at(&["declaration", "lifecycle", "initial"]).map(Value::list).unwrap_or(&[]).iter().any(|s| s.as_str() == Some(state));
     let takes: Vec<&Value> = before.iter().map(|(_, b)| b).filter(|w| kind_of(w) == "atomic_workflow"
         && w.at(&["declaration", "intent", "affects"]).map(Value::list).unwrap_or(&[]).iter().any(|a| a.str_at(&["target"]) == Some(id) && a.str_at(&["to"]) == Some(state))).collect();
-    let deletes = |w: &&Value| w.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]).iter()
+    let deletes = |w: &&Value| w.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[]).iter()
         .any(|s| s.str_at(&["record_type"]) == Some(id) && s.str_at(&["state"]) == Some("platform::PBSW_DELETE_RECORD"));
     starts || takes.is_empty() || !takes.iter().all(deletes)
 }
@@ -1447,8 +1459,8 @@ fn fits_contract(c: &Index, caller: &str, p: &Index, contract: &str) -> Vec<Stri
     let mut out = Vec::new();
     for (id, b) in c.iter().filter(|(id, _)| id.starts_with(&format!("{caller}::"))) {
         let items = |path: &[&str]| b.at(path).map(Value::list).unwrap_or(&[]).to_vec();
-        let requests = items(&["declaration", "requests"]).into_iter().filter(|r| r.str_at(&["contract"]) == Some(contract)).map(|r| (r, "takes", "field"));
-        let asks = items(&["declaration", "steps"]).into_iter().filter(|r| r.str_at(&["ask"]) == Some(contract)).map(|r| (r, "inputs", "input"));
+        let requests = items(&["declaration", "RQ"]).into_iter().filter(|r| r.str_at(&["contract"]) == Some(contract)).map(|r| (r, "takes", "field"));
+        let asks = items(&["declaration", "ST"]).into_iter().filter(|r| r.str_at(&["ask"]) == Some(contract)).map(|r| (r, "inputs", "input"));
         for (r, list, key) in requests.chain(asks) {
             let given: Vec<String> = r.get(list).map(Value::list).unwrap_or(&[]).iter().map(|i| show(i.get(key))).collect();
             out.extend(takes.iter().filter(|(k, needed)| *needed && !given.contains(k)).map(|(k, _)| format!("F7: {id} asks {contract} and leaves out {k}, which the contract requires")));
@@ -1459,7 +1471,7 @@ fn fits_contract(c: &Index, caller: &str, p: &Index, contract: &str) -> Vec<Stri
                 }
             }
         }
-        for path in items(&["declaration", "paths"]).iter().filter_map(|x| x.get("reply")).filter(|r| r.str_at(&["contract"]) == Some(contract)) {
+        for path in items(&["declaration", "TI"]).iter().filter_map(|x| x.get("reply")).filter(|r| r.str_at(&["contract"]) == Some(contract)) {
             let waits = show(path.get("outcome"));
             if !replies.iter().any(|x| show(x.get("outcome")) == waits) {
                 out.push(format!("F7: {id} waits for the reply {waits} from {contract}, which the contract never gives"));
@@ -1485,24 +1497,18 @@ mod tests {
     /// person who starts it instead breaks the circle.
     #[test]
     fn a_circle_across_members_is_refused_unless_a_person_starts_it() {
-        let workflow = |id: &str, ingress: &str, more: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  ingress: {ingress}\n{more}");
-        let ingress = |id: &str, trigger: &str| format!("envelope:\n  identity: {id}\n  kind: ingress\ndeclaration:\n  paths:\n    - path: one\n      {trigger}\n");
-        let b = index(&[
-            ("b::DBWF_SERVE", &workflow("b::DBWF_SERVE", "b::DBTI_SERVE", "  announces: [b::DBEV_SERVED]\n")),
-            ("b::DBTI_SERVE", &ingress("b::DBTI_SERVE", "service: {contract: b::DBSC_WORK}")),
-        ]);
+        let workflow = |id: &str, trigger: &str, more: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  TI:\n    - path: one\n      {trigger}\n{more}");
+        let b = index(&[("b::DBWF_SERVE", &workflow("b::DBWF_SERVE", "service: {contract: b::DBSC_WORK}", "  EV:\n    event: served\n"))]);
         let refused = |trigger: &str| {
-            let a = index(&[
-                ("a::DBWF_ASK", &workflow("a::DBWF_ASK", "a::DBTI_ASK", "  requests:\n    - {contract: b::DBSC_WORK}\n")),
-                ("a::DBTI_ASK", &ingress("a::DBTI_ASK", trigger)),
-            ]);
+            let a = index(&[("a::DBWF_ASK", &workflow("a::DBWF_ASK", trigger, "  RQ:\n    - {request: work, contract: b::DBSC_WORK}\n"))]);
             let mut found = circles(&HashMap::from([("a".to_string(), a), ("b".to_string(), b.clone())]));
             found.sort();
             found.iter().map(|f| f.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(refused("event: {event: b::DBEV_SERVED}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
+        assert_eq!(refused("event: {event: b::DBWF_SERVE#EV/served}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
         assert_eq!(refused("reply: {contract: b::DBSC_WORK}"), ["a::DBWF_ASK", "b::DBWF_SERVE"]);
-        assert!(refused("command: {operation_identity: a.ask}").is_empty());
+        assert!(refused("event: {event: b::DBWF_SERVE#EV/declined}").is_empty(), "an address names one event of its workflow");
+        assert!(refused("command: {normalization: []}").is_empty());
         assert!(refused("deadline: {record: a::DPRT_THING}").is_empty());
     }
 
@@ -1511,7 +1517,7 @@ mod tests {
     #[test]
     fn a_release_changes_a_record_type_only_as_its_stored_records_allow() {
         let shape = "envelope:\n  identity: a::DPRT_THING\n  kind: record_type\ndeclaration:\n  subdomain: a::DPSD_ONE\n  identified_by: assigned\n  fields:\n    - {name: title, type: text, role: attribute, required: true, unique_within: service, held_in: [open]}\n    - {name: note, type: text, role: attribute, required: false}\n  lifecycle:\n    states: [open, closed, erased]\n    initial: [open]\n    final: [closed, erased]\n";
-        let workflow = |id: &str, to: &str, step: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  intent:\n    affects:\n      - {{target: a::DPRT_THING, from: open, to: {to}}}\n  steps:\n    - {{step: one, state: platform::{step}, record_type: a::DPRT_THING}}\n");
+        let workflow = |id: &str, to: &str, step: &str| format!("envelope:\n  identity: {id}\n  kind: atomic_workflow\ndeclaration:\n  intent:\n    affects:\n      - {{target: a::DPRT_THING, from: open, to: {to}}}\n  ST:\n    - {{step: one, state: platform::{step}, record_type: a::DPRT_THING}}\n");
         let before = index(&[("a::DPRT_THING", shape), ("a::DBWF_CLOSE", &workflow("a::DBWF_CLOSE", "closed", "PBSW_UPDATE_RECORD")), ("a::DBWF_ERASE", &workflow("a::DBWF_ERASE", "erased", "PBSW_DELETE_RECORD"))]);
         let breaks = |old: &str, new: &str| {
             assert!(old.is_empty() || shape.contains(old), "{old}");
@@ -1544,8 +1550,8 @@ mod tests {
     #[test]
     fn a_request_and_a_wait_fit_the_contract_the_provider_seals() {
         let caller = index(&[
-            ("a::DBWF_ASK", "envelope:\n  identity: a::DBWF_ASK\n  kind: atomic_workflow\ndeclaration:\n  requests:\n    - contract: b::DBSC_WORK\n      takes: [{field: reference, from: reference}]\n"),
-            ("a::DBTI_HEAR", "envelope:\n  identity: a::DBTI_HEAR\n  kind: ingress\ndeclaration:\n  paths:\n    - {path: one, reply: {contract: b::DBSC_WORK, outcome: done}}\n"),
+            ("a::DBWF_ASK", "envelope:\n  identity: a::DBWF_ASK\n  kind: atomic_workflow\ndeclaration:\n  RQ:\n    - request: work\n      contract: b::DBSC_WORK\n      takes: [{field: reference, from: reference}]\n"),
+            ("a::DBWF_HEAR", "envelope:\n  identity: a::DBWF_HEAR\n  kind: atomic_workflow\ndeclaration:\n  TI:\n    - {path: one, reply: {contract: b::DBSC_WORK, outcome: done}}\n"),
         ]);
         let against = |takes: &str, outcome: &str| {
             let b = index(&[("b::DBSC_WORK", &format!("envelope:\n  identity: b::DBSC_WORK\n  kind: service_contract\ndeclaration:\n  takes: {{{takes}}}\n  replies:\n    - {{outcome: {outcome}, gives: {{}}}}\n"))]);
