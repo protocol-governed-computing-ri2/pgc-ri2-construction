@@ -98,8 +98,6 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
     }
     let mut workflows = Vec::new();
     for (workflow_id, workflow) in of_kind("atomic_workflow") {
-        let operation = text(workflow, &["intent", "operation"]).to_string();
-        let ns = workflow_id.split("::").next().unwrap_or("");
         // the intent's inputs in sorted order, as its canonical leaf holds them, so a plan derived
         // again from the leaves at acceptance gives the same bytes (PJ-8)
         let entries: Vec<String> = decl(workflow, &["intent", "inputs"]).and_then(Value::as_map).map(|m| { let mut k = m.keys().map(String::from).collect::<Vec<_>>(); k.sort(); k }).unwrap_or_default();
@@ -174,13 +172,15 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
                     ("when_none", step.str_at(&["when_none"]).map(|w| n.word(w)).unwrap_or(Value::Int(0))),
                 ])
             } else if checks.is_some() {
+                // the tests of the step's guard, in the order in which they refuse. One of the workflow's own names no constitution
                 let mut rules = Vec::new();
-                for (c_id, c) in of_kind("domain_constitution").into_iter().filter(|(i, _)| i.starts_with(&format!("{ns}::"))) {
-                    for cond in decl(c, &["conditions"]).map(Value::list).unwrap_or(&[]) {
-                        if cond.str_at(&["over"]) == Some("request") && cond.str_at(&["operation"]) == Some(operation.as_str()) {
-                            rules.push(map(vec![("constitution", n.id(c_id)?), ("condition", n.word(cond.str_at(&["condition"]).unwrap_or("")))]));
-                        }
-                    }
+                let tests = guards.iter().find(|g| g.str_at(&["step"]) == step.str_at(&["step"])).and_then(|g| g.get("tests"));
+                for t in tests.map(Value::list).unwrap_or(&[]) {
+                    rules.push(map(vec![
+                        ("test", n.word(t.str_at(&["guard"]).unwrap_or(""))),
+                        ("constitution", match t.str_at(&["constitution"]) { Some(c) => n.id(c)?, None => Value::Int(0) }),
+                        ("entries", Value::List(t.get("entries").map(Value::strs).unwrap_or_default().into_iter().map(|e| n.word(e)).collect())),
+                    ]));
                 }
                 map(vec![("check", Value::List(rules))])
             } else {
