@@ -222,10 +222,10 @@ fn build(live: &BTreeMap<&String, &Value>, n: &mut Names) -> Result<Value, Strin
             ("classes", Value::List(classes)),
         ]));
     }
-    let debug_log = match of_kind("debug_log").as_slice() {
+    let debug_log = match of_kind("operating_model").as_slice() {
         [] => Value::Int(0),
         [(log_id, log)] => {
-            let keeps = match decl(log, &["kept", "keeps_lines"]) {
+            let keeps = match decl(log, &["debug_log", "kept", "keeps_lines"]) {
                 Some(Value::Int(k)) if *k > 0 => *k,
                 _ => return Err(format!("{log_id} keeps no positive number of lines")),
             };
