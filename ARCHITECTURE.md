@@ -142,8 +142,8 @@ cd ~/protocol-governed-computing-ri2/pgc-ri2-platforms/platforms/signed_federate
   ok      PERB_MUTATE_EXTERNAL.md
   ok      PERB_OBSERVE_EXTERNAL.md
 
-closure: 96 admitted · proposal: 40 candidates, 0 refused
-recorded 975e1e79…
+closure: 83 admitted · proposal: 32 candidates, 0 refused
+recorded 98f11edb…
 ```
 
 Now run the planted defects through both readers:
@@ -154,10 +154,10 @@ python3 -I ../../../pgc-ri2-transformation/tools/evidence/check_parity.py ../../
 ```
 
 ```
-same      admitted lookalike: an evidence obligation that observes what it needs
-same      admitted lookalike: the first artifact of a registered kind
+same      refused  a trust root that no code verifies  → MB-16
+same      admitted lookalike: a profile names its five conditions in another order
 
-109 cases, 0 failed
+136 cases, 0 failed
 ```
 
 ### What just happened
@@ -171,7 +171,7 @@ rules agree**, so neither reader's code can be quietly holding a rule of its own
 
 ```
 src/
-    main.rs         the command surface: judge, seal, accept
+    main.rs         the command surface: judge, seal, accept, and sign or check a person's statement
     check.rs        admission: the closure, the candidates, the baseline rules
     definitions.rs  the reader of the kind vocabulary and the kind definitions
     fields.rs       the field language each kind definition uses

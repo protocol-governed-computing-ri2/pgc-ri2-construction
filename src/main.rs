@@ -15,6 +15,8 @@
 //! fixed places beside the store. `--sign <operator key file>` and `--trust <public key file>` name
 //! others. The signature sits
 //! beside the snapshot, in `<store>/signatures/<identity>.json` (SPECIFICATION.md §5).
+//! `--person-key` makes the key of somebody who approves changes, and `--sign-statement` signs one statement with
+//! it. Anyone checks the signature with the public key alone.
 //! The inspector (`inspect` in `pgc-ri2-snapshot`) reads a sealed snapshot for tools and people.
 //!
 //! Construction reads only the files the proposal lists, so nothing enters by discovery (GC-4).
@@ -33,15 +35,16 @@ mod seal;
 mod value;
 mod yaml;
 
+use pgc_ri2_snapshot_format::signature;
 use std::path::Path;
 
-const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir> [--components <dir>]] [--sign <key file>] [--trust <public key file>]\n       construct --accept <snapshot-dir> [--trust <public key file>]\n       construct --operator-key <folder> <platform>";
+const USAGE: &str = "usage: construct <proposal.yaml> --evidence <dir> [--snapshots <dir>] [--seal <dir> [--components <dir>]] [--sign <key file>] [--trust <public key file>]\n       construct --accept <snapshot-dir> [--trust <public key file>]\n       construct --operator-key <folder> <platform>\n       construct --person-key <new key file>\n       construct --public-key <key file>\n       construct --sign-statement <key file> <statement>\n       construct --check-statement <public key> <signature> <statement>";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match a.as_slice() {
-        ["--operator-key", folder, platform] => match pgc_ri2_snapshot_format::signature::operator_key(Path::new(folder), platform) {
+        ["--operator-key", folder, platform] => match signature::operator_key(Path::new(folder), platform) {
             Ok(public) => {
                 println!("operator key {folder}/signer/{platform}.key, public key {public}");
                 0
@@ -51,6 +54,10 @@ fn main() {
                 1
             }
         },
+        ["--person-key", file] => say(signature::person_key(Path::new(file))),
+        ["--public-key", file] => say(signature::public_of(Path::new(file))),
+        ["--sign-statement", file, statement] => say(signature::sign_statement(Path::new(file), statement)),
+        ["--check-statement", key, signed, statement] => say(signature::check_statement(key, signed, statement).map(|()| "the signature holds".into())),
         ["--accept", dir, "--trust", file] if trust(file) => accept(dir),
         ["--accept", dir] => accept(dir),
         [proposal, rest @ ..] if !proposal.starts_with("--") => match options(rest) {
@@ -62,9 +69,23 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Print what a person's key gave, or why it gave nothing.
+fn say(said: Result<String, String>) -> i32 {
+    match said {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(why) => {
+            println!("refused: {why}");
+            1
+        }
+    }
+}
+
 /// Trust the public key a file holds. Report a file that holds none.
 fn trust(file: &str) -> bool {
-    match pgc_ri2_snapshot_format::signature::read_public(Path::new(file)) {
+    match signature::read_public(Path::new(file)) {
         Ok(k) => seal::TRUST.set(k).is_ok(),
         Err(why) => {
             println!("refused: {why}");
