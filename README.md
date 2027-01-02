@@ -28,15 +28,19 @@ cargo test
 target/release/construct <proposal.yaml> --evidence ../evidence
 target/release/construct <proposal.yaml> --evidence ../evidence --seal ../snapshots --components ../component_cache
 target/release/construct <change.yaml> --evidence ../evidence --snapshots ../snapshots --seal ../snapshots --components ../component_cache
-target/release/construct --accept ../snapshots/<identity>
+target/release/construct --accept ../snapshots/signed_federated.0/genesis/releases/0/binding
 ```
 
 | Command | Does |
 |---|---|
 | `<proposal>` | Admits or refuses the proposal, and writes its record |
-| `--seal <dir>` | Also seals what it admits, into `<dir>/<identity>/` |
+| `--seal <dir>` | Also seals what it admits, under `<dir>`, in the folder that its name gives |
 | `--snapshots <dir>` | Finds the baseline a change names, and accepts it first |
 | `--accept <snapshot>` | Checks a sealed snapshot before anything runs against it |
+| `--person-key <new file>` | Makes a person's private key in a file that only they can read, and prints its public key |
+| `--public-key <key file>` | Prints the public key of a private key |
+| `--sign-statement <key file> <statement>` | Signs a statement, such as who approves a domain's rules |
+| `--check-statement <public key> <signature> <statement>` | Checks a signature over a statement |
 
 Each exits 0 on success, and 1 when it refuses anything or finds a gap. Construction refuses to
 judge a proposal without `--evidence`.
